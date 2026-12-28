@@ -88,6 +88,8 @@ pub struct ProtocolState {
     pub initialized_notification: Option<Value>,
     pub tools_list_response: Option<Value>,
     pub read_only_tools: HashSet<String>,
+    /// `true` once the complete paginated `tools/list` catalog has been fetched.
+    pub catalog_complete: bool,
 }
 
 impl ProtocolState {
@@ -102,6 +104,7 @@ impl ProtocolState {
 /// Parsed fields extracted from a JSON-RPC 2.0 request or notification.
 pub struct ParsedRequest {
     pub id: Value,
+    pub has_id: bool,
     pub method: String,
     pub tool_name: Option<String>,
 }
@@ -117,13 +120,23 @@ pub fn parse_request(value: &Value) -> Result<ParsedRequest> {
         .and_then(Value::as_str)
         .context("method is required")?
         .to_owned();
-    let id = value.get("id").cloned().unwrap_or(Value::Null);
+    let (has_id, id) = match value.get("id") {
+        Some(raw_id) => {
+            anyhow::ensure!(
+                matches!(raw_id, Value::String(_) | Value::Number(_) | Value::Null),
+                "jsonrpc id must be a string, number, or null"
+            );
+            (true, raw_id.clone())
+        }
+        None => (false, Value::Null),
+    };
     let tool_name = value
         .pointer("/params/name")
         .and_then(Value::as_str)
         .map(str::to_owned);
     Ok(ParsedRequest {
         id,
+        has_id,
         method,
         tool_name,
     })
@@ -177,7 +190,7 @@ pub fn classify_request(request: &ParsedRequest, state: &ProtocolState) -> Reque
     if request.method == "notifications/initialized" {
         return RequestPolicy::REPLAYABLE_NOTIFICATION;
     }
-    if request.method.starts_with("notifications/") {
+    if !request.has_id || request.method.starts_with("notifications/") {
         return RequestPolicy::NON_REPLAYABLE_NOTIFICATION;
     }
     if is_always_read_only_method(&request.method) {
@@ -201,6 +214,14 @@ pub fn tools_list_has_cursor(request: &Value) -> bool {
         .is_some_and(|value| !value.is_null())
 }
 
+/// Returns `true` when a `tools/list` response carries a non-empty pagination `nextCursor`.
+pub fn tools_list_has_next_cursor(response: &Value) -> bool {
+    response
+        .pointer("/result/nextCursor")
+        .and_then(Value::as_str)
+        .is_some_and(|cursor| !cursor.is_empty())
+}
+
 /// Updates backend-side protocol state from a successful `initialize` or `tools/list` response.
 pub fn update_protocol_state(
     state: &mut ProtocolState,
@@ -218,13 +239,21 @@ pub fn update_protocol_state(
         if tools_list_has_cursor(request) {
             // Paginated continuation page: merge discovered read-only tools without clobbering page 1.
             state.read_only_tools.extend(read_only_tools(response));
+        } else if tools_list_has_next_cursor(response) {
+            // Unpaginated page 1 of a multi-page catalog: preserve any already-merged page-2+
+            // tools and keep `catalog_complete = false` so cold/post-invalidation `tools/call`
+            // triggers full paginated discovery instead of demoting page-2+ tools.
+            state.read_only_tools.extend(read_only_tools(response));
+            state.tools_list_response = Some(response.clone());
         } else {
             state.read_only_tools = read_only_tools(response);
             state.tools_list_response = Some(response.clone());
+            state.catalog_complete = true;
         }
         info!(
             count = state.read_only_tools.len(),
             paginated = tools_list_has_cursor(request),
+            catalog_complete = state.catalog_complete,
             "refreshed replay-safe MCP tool catalog"
         );
     }
@@ -253,9 +282,13 @@ pub fn update_client_protocol_state(
     } else if parsed.method == "tools/list" {
         if tools_list_has_cursor(request) {
             state.read_only_tools.extend(read_only_tools(response));
+        } else if tools_list_has_next_cursor(response) {
+            state.read_only_tools.extend(read_only_tools(response));
+            state.tools_list_response = Some(response.clone());
         } else {
             state.read_only_tools = read_only_tools(response);
             state.tools_list_response = Some(response.clone());
+            state.catalog_complete = true;
         }
     }
 }
@@ -272,7 +305,7 @@ pub fn read_only_tools(response: &Value) -> HashSet<String> {
         .collect()
 }
 
-/// Validates an MCP protocol version string (`YYYY-MM-DD`).
+/// Validates an MCP protocol version string (`YYYY-MM-DD` valid Gregorian calendar date).
 pub fn validate_protocol_version(value: &str) -> Result<()> {
     let bytes = value.as_bytes();
     anyhow::ensure!(
@@ -284,6 +317,21 @@ pub fn validate_protocol_version(value: &str) -> Result<()> {
                 .enumerate()
                 .all(|(index, byte)| matches!(index, 4 | 7) || byte.is_ascii_digit()),
         "backend protocol_version must use YYYY-MM-DD"
+    );
+    let year: u16 = value[0..4].parse().context("invalid protocol year")?;
+    let month: u8 = value[5..7].parse().context("invalid protocol month")?;
+    let day: u8 = value[8..10].parse().context("invalid protocol day")?;
+    let is_leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => 0,
+    };
+    anyhow::ensure!(
+        (1970..=2999).contains(&year) && (1..=12).contains(&month) && (1..=max_day).contains(&day),
+        "backend protocol_version must be a valid calendar date (YYYY-MM-DD)"
     );
     Ok(())
 }
@@ -478,11 +526,13 @@ mod tests {
         };
         let health = ParsedRequest {
             id: json!(1),
+            has_id: true,
             method: "tools/call".into(),
             tool_name: Some("health".into()),
         };
         let send = ParsedRequest {
             id: json!(2),
+            has_id: true,
             method: "tools/call".into(),
             tool_name: Some("send_message".into()),
         };
@@ -503,6 +553,7 @@ mod tests {
         ] {
             let req = ParsedRequest {
                 id: json!(1),
+                has_id: true,
                 method: ro.into(),
                 tool_name: None,
             };
@@ -514,10 +565,21 @@ mod tests {
         }
         let custom = ParsedRequest {
             id: json!(2),
+            has_id: true,
             method: "custom/mutate".into(),
             tool_name: None,
         };
         assert_eq!(classify_request(&custom, &state), RequestPolicy::MUTATING);
+        let idless = ParsedRequest {
+            id: Value::Null,
+            has_id: false,
+            method: "custom/event".into(),
+            tool_name: None,
+        };
+        assert_eq!(
+            classify_request(&idless, &state),
+            RequestPolicy::NON_REPLAYABLE_NOTIFICATION
+        );
     }
 
     #[test]
@@ -613,6 +675,33 @@ mod tests {
         assert!(state.read_only_tools.contains("health"));
         assert!(state.read_only_tools.contains("status"));
         assert!(!state.read_only_tools.contains("mutate"));
+        assert!(!state.catalog_complete);
+        // Re-issuing an unpaginated page-1 `tools/list` on a paginated backend MUST NOT
+        // wipe page-2+ read-only tools and MUST keep `catalog_complete == false`.
+        update_protocol_state(&mut state, &req1, &parsed1, &resp1);
+        assert!(state.read_only_tools.contains("health"));
+        assert!(state.read_only_tools.contains("status"));
+        assert!(!state.catalog_complete);
+        // Invalid JSON-RPC `id` types and impossible calendar dates are rejected fail-closed.
+        for bad_id in [json!([1, 2]), json!({"a": 1}), json!(true)] {
+            assert!(
+                parse_request(&json!({"jsonrpc":"2.0","id":bad_id,"method":"ping"})).is_err(),
+                "expected invalid id {bad_id} to be rejected"
+            );
+        }
+        for bad_date in [
+            "0000-00-00",
+            "9999-99-99",
+            "2025-13-01",
+            "2025-02-29",
+            "2025-04-31",
+        ] {
+            assert!(
+                validate_protocol_version(bad_date).is_err(),
+                "expected invalid calendar date {bad_date} to be rejected"
+            );
+        }
+        assert!(validate_protocol_version("2024-02-29").is_ok());
         // Cached page-1 response remains intact for non-cursor fast-path requests.
         assert_eq!(
             state
@@ -652,6 +741,7 @@ mod tests {
                 let state = ProtocolState::default();
                 let req = ParsedRequest {
                     id: json!(1),
+                    has_id: true,
                     method: "tools/call".into(),
                     tool_name: Some(tool_name),
                 };

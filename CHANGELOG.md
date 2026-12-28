@@ -4,6 +4,16 @@ All notable changes to `mcp-stdio-supervisor` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and semantic versioning.
 
+## [0.1.4] - 2026-12-28
+
+### Fixed
+
+- **Paginated `tools/list` preservation (`src/protocol.rs`, `src/runtime.rs`, `src/broker.rs`):** Added explicit `catalog_complete` tracking to `ProtocolState`. An unpaginated `tools/list` response carrying `nextCursor` no longer wipes page-2+ read-only tools or suppresses full paginated `ensure_catalog_ready()` discovery on subsequent `tools/call` requests.
+- **Incremental HTTP payload budget reservation (`src/http.rs`):** Switched HTTP body budget accounting from upfront full declared `Content-Length` reservation to incremental per-chunk reservation as wire bytes actually arrive, preventing stalling clients declaring `Content-Length: 64 MiB` with zero body bytes from starving concurrent HTTP or Unix broker traffic (`503`/`-32083`). Also rejected bare `\r`/`\n` inside HTTP header lines.
+- **Bounded & timed `sops` decryption and `dotenv` size cap (`src/config.rs`):** Added a `30s` deadline (`kill_on_drop(true)`), `256 KiB` stdout / `64 KiB` stderr caps on `sops` execution, a `1 MiB` size cap on `dotenv` files, and `WARN` logging when `MCP_SUPERVISOR_*_DEADLINE_SECS` contains an invalid value.
+- **Strict JSON-RPC 2.0 `id` & calendar protocol-version validation (`src/protocol.rs`, `src/runtime.rs`, `src/broker.rs`):** Rejected non-string/non-number/non-null `id` values (`-32600`), preserved error responses for explicit `"id": null` while treating truly id-less requests as notifications (`expects_response: false`), and validated Gregorian calendar bounds on `YYYY-MM-DD` MCP protocol versions.
+- **Documentation & Community Standards (`README.md`, `CODE_OF_CONDUCT.md`):** Streamlined `Core Guarantees` for scannability, clarified `--check` validation scope, and adopted the full Contributor Covenant v2.1 text.
+
 ## [0.1.3] - 2026-12-28
 
 ### Fixed

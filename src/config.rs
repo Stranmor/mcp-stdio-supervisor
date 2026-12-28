@@ -234,11 +234,20 @@ impl LeaseSet {
 /// and return durable unknown outcomes, so this deadline only fires for a
 /// genuinely wedged backend. Overridable via `MCP_SUPERVISOR_REQUEST_DEADLINE_SECS`.
 pub fn request_deadline_secs() -> u64 {
-    std::env::var("MCP_SUPERVISOR_REQUEST_DEADLINE_SECS")
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .filter(|secs| *secs > 0)
-        .unwrap_or(DEFAULT_REQUEST_DEADLINE_SECS)
+    match std::env::var("MCP_SUPERVISOR_REQUEST_DEADLINE_SECS") {
+        Ok(raw) => match raw.trim().parse::<u64>() {
+            Ok(secs) if secs > 0 => secs,
+            _ => {
+                tracing::warn!(
+                    env = "MCP_SUPERVISOR_REQUEST_DEADLINE_SECS",
+                    default_secs = DEFAULT_REQUEST_DEADLINE_SECS,
+                    "ignoring invalid or zero deadline override; falling back to default"
+                );
+                DEFAULT_REQUEST_DEADLINE_SECS
+            }
+        },
+        Err(_) => DEFAULT_REQUEST_DEADLINE_SECS,
+    }
 }
 
 /// Faster deadline for read-only requests, clamped to [`request_deadline_secs`].
@@ -246,12 +255,21 @@ pub fn request_deadline_secs() -> u64 {
 /// Overridable via `MCP_SUPERVISOR_READ_ONLY_DEADLINE_SECS`.
 pub fn read_only_request_deadline_secs() -> u64 {
     let mutating_ceiling = request_deadline_secs();
-    std::env::var("MCP_SUPERVISOR_READ_ONLY_DEADLINE_SECS")
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .filter(|secs| *secs > 0)
-        .unwrap_or(DEFAULT_READ_ONLY_REQUEST_DEADLINE_SECS)
-        .min(mutating_ceiling)
+    let configured = match std::env::var("MCP_SUPERVISOR_READ_ONLY_DEADLINE_SECS") {
+        Ok(raw) => match raw.trim().parse::<u64>() {
+            Ok(secs) if secs > 0 => secs,
+            _ => {
+                tracing::warn!(
+                    env = "MCP_SUPERVISOR_READ_ONLY_DEADLINE_SECS",
+                    default_secs = DEFAULT_READ_ONLY_REQUEST_DEADLINE_SECS,
+                    "ignoring invalid or zero read-only deadline override; falling back to default"
+                );
+                DEFAULT_READ_ONLY_REQUEST_DEADLINE_SECS
+            }
+        },
+        Err(_) => DEFAULT_READ_ONLY_REQUEST_DEADLINE_SECS,
+    };
+    configured.min(mutating_ceiling)
 }
 
 /// Loads and validates a supervisor JSON config file, requiring a regular,
@@ -477,12 +495,20 @@ pub fn looks_secret_bearing(key: &str) -> bool {
 /// Resolves inherited, static, `dotenv`, and SOPS environment values into
 /// `Zeroizing` buffers before spawning the supervised child process.
 pub async fn resolve_environment(config: &EnvironmentConfig) -> Result<ResolvedEnvironment> {
-    resolve_environment_with_sops_bin(config, Path::new("sops")).await
+    resolve_environment_with_sops_options(config, Path::new("sops"), DEFAULT_SOPS_TIMEOUT).await
 }
 
 async fn resolve_environment_with_sops_bin(
     config: &EnvironmentConfig,
     sops_bin: &Path,
+) -> Result<ResolvedEnvironment> {
+    resolve_environment_with_sops_options(config, sops_bin, DEFAULT_SOPS_TIMEOUT).await
+}
+
+async fn resolve_environment_with_sops_options(
+    config: &EnvironmentConfig,
+    sops_bin: &Path,
+    sops_timeout: std::time::Duration,
 ) -> Result<ResolvedEnvironment> {
     let mut values = BTreeMap::<String, Zeroizing<String>>::new();
     for key in &config.inherit {
@@ -499,10 +525,21 @@ async fn resolve_environment_with_sops_bin(
         values.insert(key.clone(), Zeroizing::new(value.clone()));
     }
     for source in &config.dotenv {
+        const MAX_DOTENV_BYTES: usize = 1024 * 1024;
         let file = open_owner_only_regular_file(&source.path, "dotenv source", true)?;
+        let mut raw_buf = Zeroizing::new(Vec::new());
+        let bytes_read = file
+            .take((MAX_DOTENV_BYTES + 1) as u64)
+            .read_to_end(&mut raw_buf)
+            .with_context(|| format!("read dotenv source {}", source.path.display()))?;
+        anyhow::ensure!(
+            bytes_read <= MAX_DOTENV_BYTES,
+            "dotenv source exceeds 1 MiB limit: {}",
+            source.path.display()
+        );
         let selected = source.keys.iter().cloned().collect::<HashSet<_>>();
         let mut found = HashSet::new();
-        for item in dotenvy::from_read_iter(file) {
+        for item in dotenvy::from_read_iter(std::io::Cursor::new(raw_buf.as_slice())) {
             let (key, value) =
                 item.with_context(|| format!("parse dotenv source {}", source.path.display()))?;
             if selected.contains(&key) {
@@ -520,49 +557,110 @@ async fn resolve_environment_with_sops_bin(
         }
     }
     for source in &config.sops {
-        let file = open_owner_only_regular_file(&source.path, "SOPS source", true)?;
-        let extraction = format!("[\"{}\"]", source.key);
-        let mut command = Command::new(sops_bin);
-        command.arg("--decrypt");
-        if let Some(input_type) = sops_input_type_for_path(&source.path) {
-            command
-                .arg("--input-type")
-                .arg(input_type)
-                .arg("--extract")
-                .arg(&extraction)
-                .arg("/dev/stdin")
-                .stdin(Stdio::from(file));
-        } else {
-            drop(file);
-            command
-                .arg("--extract")
-                .arg(&extraction)
-                .arg(&source.path)
-                .stdin(Stdio::null());
-        }
-        let output = command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .await
-            .with_context(|| format!("run SOPS for {}", source.path.display()))?;
-        anyhow::ensure!(
-            output.status.success(),
-            "SOPS could not resolve {} from {}",
-            source.key,
-            source.path.display()
-        );
-        let value =
-            Zeroizing::new(String::from_utf8(output.stdout).context("SOPS output is not UTF-8")?);
-        let value = Zeroizing::new(value.trim().to_string());
-        anyhow::ensure!(
-            !value.is_empty(),
-            "SOPS key {} resolved to an empty value",
-            source.key
-        );
+        let value = run_bounded_sops(sops_bin, source, sops_timeout).await?;
         values.insert(source.env.clone(), value);
     }
     Ok(ResolvedEnvironment(values.into_iter().collect()))
+}
+
+const DEFAULT_SOPS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const MAX_SOPS_STDOUT_BYTES: usize = 256 * 1024;
+const MAX_SOPS_STDERR_BYTES: usize = 64 * 1024;
+
+async fn run_bounded_sops(
+    sops_bin: &Path,
+    source: &SopsSource,
+    sops_timeout: std::time::Duration,
+) -> Result<Zeroizing<String>> {
+    use tokio::io::AsyncReadExt;
+
+    let file = open_owner_only_regular_file(&source.path, "SOPS source", true)?;
+    let extraction = format!("[\"{}\"]", source.key);
+    let mut command = Command::new(sops_bin);
+    command.arg("--decrypt").kill_on_drop(true);
+    if let Some(input_type) = sops_input_type_for_path(&source.path) {
+        command
+            .arg("--input-type")
+            .arg(input_type)
+            .arg("--extract")
+            .arg(&extraction)
+            .arg("/dev/stdin")
+            .stdin(Stdio::from(file));
+    } else {
+        drop(file);
+        command
+            .arg("--extract")
+            .arg(&extraction)
+            .arg(&source.path)
+            .stdin(Stdio::null());
+    }
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("run SOPS for {}", source.path.display()))?;
+    let mut stdout_pipe = child.stdout.take().context("capture SOPS stdout pipe")?;
+    let mut stderr_pipe = child.stderr.take().context("capture SOPS stderr pipe")?;
+
+    let collected = tokio::time::timeout(sops_timeout, async {
+        let read_out = async {
+            let mut buf = Zeroizing::new(Vec::new());
+            stdout_pipe
+                .take((MAX_SOPS_STDOUT_BYTES + 1) as u64)
+                .read_to_end(&mut buf)
+                .await?;
+            Ok::<_, std::io::Error>(buf)
+        };
+        let read_err = async {
+            let mut buf = Vec::new();
+            stderr_pipe
+                .take((MAX_SOPS_STDERR_BYTES + 1) as u64)
+                .read_to_end(&mut buf)
+                .await?;
+            Ok::<_, std::io::Error>(buf)
+        };
+        let (out_res, err_res, status_res) = tokio::join!(read_out, read_err, child.wait());
+        Ok::<_, anyhow::Error>((out_res?, err_res?, status_res?))
+    })
+    .await;
+
+    let (stdout_buf, _stderr_buf, status) = match collected {
+        Ok(res) => {
+            res.with_context(|| format!("collect SOPS output for {}", source.path.display()))?
+        }
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            bail!(
+                "SOPS timed out after {}s while resolving {} from {}",
+                sops_timeout.as_secs(),
+                source.key,
+                source.path.display()
+            );
+        }
+    };
+    anyhow::ensure!(
+        stdout_buf.len() <= MAX_SOPS_STDOUT_BYTES,
+        "SOPS output exceeded {} bytes while resolving {} from {}",
+        MAX_SOPS_STDOUT_BYTES,
+        source.key,
+        source.path.display()
+    );
+    anyhow::ensure!(
+        status.success(),
+        "SOPS could not resolve {} from {}",
+        source.key,
+        source.path.display()
+    );
+    let raw_str =
+        Zeroizing::new(String::from_utf8(stdout_buf.to_vec()).context("SOPS output is not UTF-8")?);
+    let value = Zeroizing::new(raw_str.trim().to_string());
+    anyhow::ensure!(
+        !value.is_empty(),
+        "SOPS key {} resolved to an empty value",
+        source.key
+    );
+    Ok(value)
 }
 
 fn sops_input_type_for_path(path: &Path) -> Option<&'static str> {
@@ -850,6 +948,54 @@ mod tests {
         assert_eq!(
             map.get("BACKEND_API_TOKEN").map(String::as_str),
             Some("super-secret-from-stdin")
+        );
+
+        // Stalled sops invocation MUST fail closed within sops_timeout instead of hanging forever
+        let slow_sops = dir.path().join("slow-sops.sh");
+        let slow_status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("printf '%s' \"$1\" > \"$2\" && chmod 0755 \"$2\"")
+            .arg("--")
+            .arg("#!/bin/sh\nsleep 30\n")
+            .arg(&slow_sops)
+            .status()
+            .expect("write slow sops");
+        assert!(slow_status.success());
+        let timeout_err = resolve_environment_with_sops_options(
+            &env_cfg,
+            &slow_sops,
+            std::time::Duration::from_millis(120),
+        )
+        .await
+        .err()
+        .expect("stalled sops must time out");
+        assert!(
+            timeout_err.to_string().contains("SOPS timed out"),
+            "unexpected timeout error: {timeout_err}"
+        );
+
+        // Oversized sops stdout MUST fail closed without unbounded allocation
+        let big_sops = dir.path().join("big-sops.sh");
+        let big_status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("printf '%s' \"$1\" > \"$2\" && chmod 0755 \"$2\"")
+            .arg("--")
+            .arg("#!/bin/sh\nhead -c 300000 /dev/zero | tr '\\0' 'A'\n")
+            .arg(&big_sops)
+            .status()
+            .expect("write big sops");
+        assert!(big_status.success());
+        let big_err = resolve_environment_with_sops_options(
+            &env_cfg,
+            &big_sops,
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .err()
+        .expect("oversized sops output must be rejected");
+        assert!(
+            big_err.to_string().contains("SOPS output exceeded"),
+            "unexpected oversized output error: {big_err}"
         );
 
         std::fs::set_permissions(&secret_file, std::fs::Permissions::from_mode(0o644))

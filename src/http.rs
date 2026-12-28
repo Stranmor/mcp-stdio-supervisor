@@ -447,11 +447,10 @@ where
             return Ok(());
         }
     };
-    let budget_units = u32::try_from(content_length.max(1)).unwrap_or(u32::MAX);
-    let Ok(_budget_permit) = payload_budget.try_acquire_many(budget_units) else {
+    if send_continue && content_length > 0 && payload_budget.available_permits() == 0 {
         write_http_response(writer, HttpStatus::ServiceUnavailable, None).await?;
         return Ok(());
-    };
+    }
     if send_continue {
         writer
             .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
@@ -459,25 +458,58 @@ where
             .context("write HTTP 100 Continue")?;
         writer.flush().await.context("flush HTTP 100 Continue")?;
     }
+    // Reserve shared payload memory budget incrementally as body bytes actually
+    // arrive on the wire so a stalling client declaring `Content-Length: 64 MiB`
+    // without sending body bytes holds zero permits and cannot starve other clients.
+    enum BodyReadOutcome {
+        Complete,
+        Truncated,
+        Overloaded,
+        Io(std::io::Error),
+    }
     let mut body = Vec::with_capacity(content_length.min(64 * 1024));
-    let read_res = timeout(
-        body_timeout,
-        (&mut reader)
-            .take(content_length as u64)
-            .read_to_end(&mut body),
-    )
+    let mut budget_permits: Vec<tokio::sync::OwnedSemaphorePermit> = Vec::new();
+    let read_res = timeout(body_timeout, async {
+        let mut remaining = content_length;
+        let mut scratch = vec![0u8; remaining.min(64 * 1024)];
+        while remaining > 0 {
+            let chunk_cap = remaining.min(scratch.len());
+            match reader.read(&mut scratch[..chunk_cap]).await {
+                Ok(0) => return BodyReadOutcome::Truncated,
+                Ok(n) => {
+                    let units = u32::try_from(n).unwrap_or(u32::MAX);
+                    match payload_budget.clone().try_acquire_many_owned(units) {
+                        Ok(permit) => budget_permits.push(permit),
+                        Err(_) => return BodyReadOutcome::Overloaded,
+                    }
+                    body.extend_from_slice(&scratch[..n]);
+                    remaining -= n;
+                }
+                Err(error) => return BodyReadOutcome::Io(error),
+            }
+        }
+        BodyReadOutcome::Complete
+    })
     .await;
     match read_res {
-        Ok(Ok(_)) if body.len() == content_length => {}
+        Ok(BodyReadOutcome::Complete) => {}
+        Ok(BodyReadOutcome::Overloaded) => {
+            write_http_response(writer, HttpStatus::ServiceUnavailable, None).await?;
+            return Ok(());
+        }
+        Ok(BodyReadOutcome::Truncated) => {
+            write_http_response(writer, HttpStatus::BadRequest, None).await?;
+            return Ok(());
+        }
+        Ok(BodyReadOutcome::Io(error)) => {
+            return Err(error).context("read HTTP request body");
+        }
         Err(_) => {
             write_http_response(writer, HttpStatus::RequestTimeout, None).await?;
             return Ok(());
         }
-        _ => {
-            write_http_response(writer, HttpStatus::BadRequest, None).await?;
-            return Ok(());
-        }
     }
+    let _budget_permits = budget_permits;
     let request: Value = match serde_json::from_slice(&body) {
         Ok(request) => request,
         Err(_) => {
@@ -556,6 +588,9 @@ where
     let head = String::from_utf8(raw).map_err(|_| HttpStatus::BadRequest)?;
     let mut lines = head.split("\r\n");
     let request_line = lines.next().ok_or(HttpStatus::BadRequest)?;
+    if request_line.contains('\r') || request_line.contains('\n') {
+        return Err(HttpStatus::BadRequest);
+    }
     let mut parts = request_line.split(' ');
     let method = parts.next().ok_or(HttpStatus::BadRequest)?;
     let target = parts.next().ok_or(HttpStatus::BadRequest)?.to_owned();
@@ -592,6 +627,9 @@ where
     for line in lines {
         if line.is_empty() {
             continue;
+        }
+        if line.contains('\r') || line.contains('\n') {
+            return Err(HttpStatus::BadRequest);
         }
         let (name, value) = line.split_once(':').ok_or(HttpStatus::BadRequest)?;
         if name.is_empty() || !name.bytes().all(is_http_token_byte) {
@@ -1158,6 +1196,65 @@ mod tests {
         assert!(
             resp_b.starts_with("HTTP/1.1 408 Request Timeout\r\n"),
             "expected 408 on stalled body, got {resp_b:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stalling_large_content_length_holds_zero_budget_and_bare_lf_header_is_rejected() {
+        // 1. Bare LF inside header line is rejected with 400 Bad Request
+        let smuggled = b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:18731\nX-Injected: 1\r\nContent-Length: 0\r\n\r\n";
+        let mut smuggled_reader = BufReader::new(&smuggled[..]);
+        assert_eq!(
+            read_http_request_head(&mut smuggled_reader).await,
+            Err(HttpStatus::BadRequest)
+        );
+
+        // 2. Stalling client declaring 64 MiB Content-Length without sending bytes MUST NOT drain shared budget
+        let shared_budget = Arc::new(Semaphore::new(1024));
+        let (mut attacker_client, attacker_server) = tokio::io::duplex(256);
+        let (read_a, write_a) = tokio::io::split(attacker_server);
+        let mut reader_a = BufReader::new(read_a);
+        let mut writer_a = BufWriter::new(write_a);
+        attacker_client
+            .write_all(b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:18731\r\nContent-Type: application/json\r\nContent-Length: 67108864\r\n\r\n")
+            .await
+            .expect("write stalling large Content-Length headers");
+
+        let budget_clone = Arc::clone(&shared_budget);
+        let attacker_task = tokio::spawn(async move {
+            let res = handle_http_connection_with_timeouts(
+                &mut reader_a,
+                &mut writer_a,
+                18731,
+                dummy_http_runtime(),
+                None,
+                budget_clone,
+                Duration::from_secs(1),
+                Duration::from_millis(120),
+            )
+            .await;
+            drop((reader_a, writer_a));
+            res
+        });
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            shared_budget.available_permits(),
+            1024,
+            "stalling declared Content-Length must hold 0 budget before body bytes arrive"
+        );
+        attacker_task
+            .await
+            .expect("attacker join")
+            .expect("stalling handler must finish cleanly with 408");
+        let mut attacker_resp = String::new();
+        attacker_client
+            .read_to_string(&mut attacker_resp)
+            .await
+            .expect("read attacker 408");
+        assert!(
+            attacker_resp.starts_with("HTTP/1.1 408 Request Timeout\r\n"),
+            "expected 408 for stalled 64 MiB body, got {attacker_resp:?}"
         );
     }
 }

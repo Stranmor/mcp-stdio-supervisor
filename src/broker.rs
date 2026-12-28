@@ -95,7 +95,12 @@ impl BrokerRuntime {
     /// Handles a client request via the non-blocking control-plane cache or the
     /// serialized backend with dual read-only / mutating deadlines.
     pub async fn handle(&self, bootstrap: &ClientBootstrap, request: Value) -> Vec<Value> {
-        let request_id = request.get("id").cloned().unwrap_or(Value::Null);
+        let has_id = request.get("id").is_some();
+        let request_id = request
+            .get("id")
+            .filter(|v| matches!(v, Value::String(_) | Value::Number(_) | Value::Null))
+            .cloned()
+            .unwrap_or(Value::Null);
         if let Err(error) = validate_bootstrap(bootstrap) {
             return vec![json_rpc_error_value(
                 &request_id,
@@ -127,11 +132,11 @@ impl BrokerRuntime {
                 format!("client bootstrap was rejected: {error}"),
             )];
         }
-        // On cold start or after `notifications/tools/list_changed`, ensure the
-        // tool catalog is refreshed BEFORE classifying `tools/call` so read-only
-        // tools receive the fast read-only deadline instead of falling back to
-        // the 240s mutating ceiling and unknown-outcome timeout wording.
-        if request_method == "tools/call" && self.cache.read().await.tools_list_response.is_none() {
+        // On cold start, after `notifications/tools/list_changed`, or after an
+        // unpaginated page-1 `tools/list` on a paginated backend, ensure the
+        // complete tool catalog is refreshed BEFORE classifying `tools/call` so
+        // page-2+ read-only tools receive the fast read-only deadline.
+        if request_method == "tools/call" && !runtime.state.catalog_complete {
             let ro_deadline = Duration::from_secs(read_only_request_deadline_secs());
             match timeout(ro_deadline, runtime.ensure_catalog_ready()).await {
                 Ok(Ok(())) => {
@@ -140,11 +145,15 @@ impl BrokerRuntime {
                 Ok(Err(error)) => {
                     warn!(error = %error, "broker cold catalog refresh failed");
                     self.cache.write().await.update_from(&runtime.state);
-                    return vec![json_rpc_error_value(
-                        &request_id,
-                        SUPERVISOR_BACKEND_ERROR,
-                        "The MCP backend failed to refresh its tool catalog before executing the request. The client transport remains active; retry the request.",
-                    )];
+                    return if has_id {
+                        vec![json_rpc_error_value(
+                            &request_id,
+                            SUPERVISOR_BACKEND_ERROR,
+                            "The MCP backend failed to refresh its tool catalog before executing the request. The client transport remains active; retry the request.",
+                        )]
+                    } else {
+                        Vec::new()
+                    };
                 }
                 Err(_) => {
                     warn!(
@@ -154,6 +163,7 @@ impl BrokerRuntime {
                     runtime.stop().await;
                     runtime.state.read_only_tools.clear();
                     runtime.state.tools_list_response = None;
+                    runtime.state.catalog_complete = false;
                     let recycled_detached = runtime.recycle_detached_daemon().await;
                     self.cache.write().await.update_from(&runtime.state);
                     let suffix = if recycled_detached {
@@ -161,14 +171,18 @@ impl BrokerRuntime {
                     } else {
                         "was restarted"
                     };
-                    return vec![json_rpc_error_value(
-                        &request_id,
-                        SUPERVISOR_BACKEND_ERROR,
-                        format!(
-                            "supervised MCP backend did not answer catalog refresh within {}s; the request was not sent and the backend {suffix}",
-                            ro_deadline.as_secs()
-                        ),
-                    )];
+                    return if has_id {
+                        vec![json_rpc_error_value(
+                            &request_id,
+                            SUPERVISOR_BACKEND_ERROR,
+                            format!(
+                                "supervised MCP backend did not answer catalog refresh within {}s; the request was not sent and the backend {suffix}",
+                                ro_deadline.as_secs()
+                            ),
+                        )]
+                    } else {
+                        Vec::new()
+                    };
                 }
             }
         }
@@ -200,8 +214,12 @@ impl BrokerRuntime {
                 runtime.stop().await;
                 runtime.state.read_only_tools.clear();
                 runtime.state.tools_list_response = None;
+                runtime.state.catalog_complete = false;
                 let recycled_detached = runtime.recycle_detached_daemon().await;
                 self.cache.write().await.update_from(&runtime.state);
+                if !has_id {
+                    return Vec::new();
+                }
                 let suffix = if recycled_detached {
                     "and the detached backend daemon were restarted"
                 } else {
@@ -587,6 +605,7 @@ pub async fn run_broker_client(config: SupervisorConfig) -> Result<()> {
             Err(error) => {
                 state.read_only_tools.clear();
                 state.tools_list_response = None;
+                state.catalog_complete = false;
                 warn!(
                     method = %parsed.method,
                     tool = parsed.tool_name.as_deref().unwrap_or(""),
@@ -621,6 +640,7 @@ pub async fn run_broker_client(config: SupervisorConfig) -> Result<()> {
         if catalog_invalidated {
             state.read_only_tools.clear();
             state.tools_list_response = None;
+            state.catalog_complete = false;
         }
         let matching_response = response
             .messages
@@ -986,5 +1006,88 @@ mod tests {
         binder.await.expect("binder join");
         let recorded = std::fs::read_to_string(&args_log).expect("read systemctl args");
         assert_eq!(recorded.trim(), "--user start mcp-test-broker.service");
+    }
+
+    #[tokio::test]
+    async fn unpaginated_tools_list_on_paginated_backend_does_not_demote_page_two_read_only_tools()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend_script = dir.path().join("paginated-backend.sh");
+        let script_body = "#!/bin/sh\n\
+             while IFS= read -r line; do\n\
+               id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\"\\1\"/p')\n\
+               case \"$line\" in\n\
+                 *'\"method\":\"initialize\"'*)\n\
+                   printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"serverInfo\":{\"name\":\"paged\",\"version\":\"1\"}}}\\n' \"$id\"\n\
+                   ;;\n\
+                 *'\"method\":\"tools/list\"'*)\n\
+                   if printf '%s' \"$line\" | grep -q '\"cursor\":\"p2\"'; then\n\
+                     printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"tools\":[{\"name\":\"page2_ro\",\"annotations\":{\"readOnlyHint\":true}}]}}\\n' \"$id\"\n\
+                   else\n\
+                     printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"tools\":[{\"name\":\"page1_ro\",\"annotations\":{\"readOnlyHint\":true}}],\"nextCursor\":\"p2\"}}\\n' \"$id\"\n\
+                   fi\n\
+                   ;;\n\
+                 *'\"method\":\"tools/call\"'*)\n\
+                   printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}\\n' \"$id\"\n\
+                   ;;\n\
+               esac\n\
+             done\n";
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("printf '%s' \"$1\" > \"$2\" && chmod 0755 \"$2\"")
+            .arg("--")
+            .arg(script_body)
+            .arg(&backend_script)
+            .status()
+            .expect("write paginated backend script");
+        assert!(status.success());
+
+        let broker = BrokerRuntime::new(SupervisorConfig {
+            version: crate::config::CONFIG_VERSION,
+            backend: crate::config::BackendConfig {
+                executable: backend_script,
+                args: Vec::new(),
+                cwd: None,
+                protocol_version: Some("2025-06-18".to_string()),
+                detached_daemon_pid_file: None,
+                detached_daemon_markers: Vec::new(),
+            },
+            environment: crate::config::EnvironmentConfig::default(),
+            exclusive_locks: Vec::new(),
+            policy: crate::config::PolicyConfig {
+                deny_non_read_only_tools: true,
+            },
+            broker: None,
+        });
+        let bootstrap = ClientBootstrap::default();
+
+        // Client calls unpaginated `tools/list` FIRST (receiving only page 1 with nextCursor="p2").
+        let list_reply = broker
+            .handle(
+                &bootstrap,
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}),
+            )
+            .await;
+        assert_eq!(
+            list_reply[0]
+                .pointer("/result/nextCursor")
+                .and_then(Value::as_str),
+            Some("p2")
+        );
+
+        // Now calling `page2_ro` MUST trigger full paginated discovery (since catalog_complete == false)
+        // and succeed under `deny_non_read_only_tools: true` instead of being blocked with -32081!
+        let call_reply = broker
+            .handle(
+                &bootstrap,
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"page2_ro","arguments":{}}}),
+            )
+            .await;
+        assert!(
+            call_reply[0].get("error").is_none(),
+            "page-2 read-only tool must not be demoted to mutating after unpaginated tools/list: {:?}",
+            call_reply
+        );
+        broker.stop().await;
     }
 }
