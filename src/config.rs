@@ -839,7 +839,11 @@ mod tests {
         let resolved = resolve_environment_with_sops_bin(&env_cfg, &mock_sops)
             .await
             .expect("FD-backed sops resolution must succeed");
-        let map: BTreeMap<_, _> = resolved.0.iter().map(|(k, v)| (k, v.to_string())).collect();
+        let map: BTreeMap<_, _> = resolved
+            .0
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.to_string()))
+            .collect();
         assert_eq!(
             map.get("BACKEND_API_TOKEN").map(String::as_str),
             Some("super-secret-from-stdin")
