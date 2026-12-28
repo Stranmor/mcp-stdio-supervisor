@@ -47,7 +47,7 @@ impl HttpDaemon {
                     let _ = child.start_kill();
                     let _ = child.wait().await;
                     last_error = Some(error);
-                },
+                }
             }
         }
         Err(last_error.unwrap_or_else(|| anyhow!("HTTP facade did not become ready")))
@@ -98,13 +98,19 @@ fn test_config() -> Result<TestConfig> {
     });
     std::fs::write(&config, serde_json::to_vec_pretty(&value)?)?;
     std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600))?;
-    Ok(TestConfig { _temp: temp, config, generation })
+    Ok(TestConfig {
+        _temp: temp,
+        config,
+        generation,
+    })
 }
 
 fn free_loopback_port() -> Result<u16> {
     static RESERVED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
     let reserved = RESERVED.get_or_init(|| Mutex::new(HashSet::new()));
-    let mut guard = reserved.lock().map_err(|_| anyhow!("reserved port lock poisoned"))?;
+    let mut guard = reserved
+        .lock()
+        .map_err(|_| anyhow!("reserved port lock poisoned"))?;
     let mut held = Vec::new();
     for _ in 0..64 {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
@@ -118,11 +124,14 @@ fn free_loopback_port() -> Result<u16> {
 }
 
 async fn wait_until_http(child: &mut Child, port: u16) -> Result<()> {
-    let deadline =
-        Instant::now().checked_add(Duration::from_secs(5)).context("HTTP test deadline")?;
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(5))
+        .context("HTTP test deadline")?;
     loop {
         if let Some(status) = child.try_wait()? {
-            return Err(anyhow!("HTTP facade exited before opening 127.0.0.1:{port} ({status})"));
+            return Err(anyhow!(
+                "HTTP facade exited before opening 127.0.0.1:{port} ({status})"
+            ));
         }
         if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
             if let Some(status) = child.try_wait()? {
@@ -151,10 +160,16 @@ impl HttpResponse {
 }
 
 async fn raw_roundtrip(port: u16, request: &[u8]) -> Result<HttpResponse> {
-    let mut stream = timeout(Duration::from_secs(5), TcpStream::connect(("127.0.0.1", port)))
+    let mut stream = timeout(
+        Duration::from_secs(5),
+        TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await
+    .context("connect HTTP facade")??;
+    stream
+        .write_all(request)
         .await
-        .context("connect HTTP facade")??;
-    stream.write_all(request).await.context("write HTTP request")?;
+        .context("write HTTP request")?;
     stream.flush().await?;
     let mut raw = Vec::new();
     timeout(Duration::from_secs(5), stream.read_to_end(&mut raw))
@@ -168,13 +183,22 @@ async fn raw_roundtrip_truncated(
     head: &[u8],
     partial_body: &[u8],
 ) -> Result<HttpResponse> {
-    let mut stream = timeout(Duration::from_secs(5), TcpStream::connect(("127.0.0.1", port)))
-        .await
-        .context("connect HTTP facade")??;
+    let mut stream = timeout(
+        Duration::from_secs(5),
+        TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await
+    .context("connect HTTP facade")??;
     stream.write_all(head).await.context("write HTTP head")?;
-    stream.write_all(partial_body).await.context("write partial HTTP body")?;
+    stream
+        .write_all(partial_body)
+        .await
+        .context("write partial HTTP body")?;
     stream.flush().await?;
-    stream.shutdown().await.context("shutdown HTTP write side")?;
+    stream
+        .shutdown()
+        .await
+        .context("shutdown HTTP write side")?;
     let mut raw = Vec::new();
     timeout(Duration::from_secs(5), stream.read_to_end(&mut raw))
         .await
@@ -188,11 +212,20 @@ fn parse_response(raw: &[u8]) -> Result<HttpResponse> {
         .position(|window| window == b"\r\n\r\n")
         .context("HTTP response has no header terminator")?;
     let head = std::str::from_utf8(&raw[..split]).context("HTTP response head is not UTF-8")?;
-    let status_line = head.lines().next().context("HTTP response has no status line")?;
+    let status_line = head
+        .lines()
+        .next()
+        .context("HTTP response has no status line")?;
     let mut parts = status_line.splitn(3, ' ');
     let _version = parts.next().context("HTTP status line has no version")?;
-    let status: u16 = parts.next().context("HTTP status line has no code")?.parse()?;
-    Ok(HttpResponse { status, body: raw[split + 4..].to_vec() })
+    let status: u16 = parts
+        .next()
+        .context("HTTP status line has no code")?
+        .parse()?;
+    Ok(HttpResponse {
+        status,
+        body: raw[split + 4..].to_vec(),
+    })
 }
 
 async fn post_json(port: u16, value: &Value) -> Result<HttpResponse> {
@@ -232,7 +265,8 @@ async fn http_initialize_notification_list_and_call_share_one_backend() -> Resul
 
     let init = http_initialize(daemon.port, 1, "2025-11-25").await?;
     assert_eq!(
-        init.pointer("/result/protocolVersion").and_then(Value::as_str),
+        init.pointer("/result/protocolVersion")
+            .and_then(Value::as_str),
         Some("2025-06-18"),
         "HTTP initialize must report the pinned backend version, got {init}"
     );
@@ -245,9 +279,11 @@ async fn http_initialize_notification_list_and_call_share_one_backend() -> Resul
     assert_eq!(notified.status, 202, "notification must return 202");
     assert!(notified.body.is_empty(), "202 must carry an empty body");
 
-    let list =
-        post_json(daemon.port, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}))
-            .await?;
+    let list = post_json(
+        daemon.port,
+        &json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+    )
+    .await?;
     assert_eq!(list.status, 200);
     let list_body = list.json()?;
     let names: Vec<&str> = list_body
@@ -257,8 +293,14 @@ async fn http_initialize_notification_list_and_call_share_one_backend() -> Resul
         .iter()
         .filter_map(|tool| tool.get("name").and_then(Value::as_str))
         .collect();
-    assert!(names.contains(&"health"), "tools/list must advertise health: {list_body}");
-    assert!(names.contains(&"mutate"), "tools/list must advertise mutate: {list_body}");
+    assert!(
+        names.contains(&"health"),
+        "tools/list must advertise health: {list_body}"
+    );
+    assert!(
+        names.contains(&"mutate"),
+        "tools/list must advertise mutate: {list_body}"
+    );
 
     let call = post_json(
         daemon.port,
@@ -268,7 +310,9 @@ async fn http_initialize_notification_list_and_call_share_one_backend() -> Resul
     assert_eq!(call.status, 200);
     let call_body = call.json()?;
     assert_eq!(
-        call_body.pointer("/result/structuredContent/generation").and_then(Value::as_u64),
+        call_body
+            .pointer("/result/structuredContent/generation")
+            .and_then(Value::as_u64),
         Some(1),
         "first HTTP generation must be 1: {call_body}"
     );
@@ -308,11 +352,15 @@ async fn http_concurrent_clients_serialize_without_mixing_responses() -> Result<
         "concurrent responses must not mix: {second_body}"
     );
     assert_eq!(
-        first_body.pointer("/result/structuredContent/generation").and_then(Value::as_u64),
+        first_body
+            .pointer("/result/structuredContent/generation")
+            .and_then(Value::as_u64),
         Some(1)
     );
     assert_eq!(
-        second_body.pointer("/result/structuredContent/generation").and_then(Value::as_u64),
+        second_body
+            .pointer("/result/structuredContent/generation")
+            .and_then(Value::as_u64),
         Some(1)
     );
     assert_eq!(std::fs::read_to_string(&setup.generation)?.trim(), "1");
@@ -348,15 +396,24 @@ async fn http_get_delete_and_unknown_paths_follow_the_contract() -> Result<()> {
     .await?;
     assert_eq!(unknown_get.status, 404);
 
-    let unknown_post =
-        post_json(daemon.port, &json!({"jsonrpc":"2.0","id":1,"method":"ping"})).await?;
-    assert_eq!(unknown_post.status, 200, "POST /mcp must still work after 404s");
+    let unknown_post = post_json(
+        daemon.port,
+        &json!({"jsonrpc":"2.0","id":1,"method":"ping"}),
+    )
+    .await?;
+    assert_eq!(
+        unknown_post.status, 200,
+        "POST /mcp must still work after 404s"
+    );
     let raw_unknown_post = raw_roundtrip(
         daemon.port,
         b"POST /unknown HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
     )
     .await?;
-    assert_eq!(raw_unknown_post.status, 404, "POST to an unknown path must return 404");
+    assert_eq!(
+        raw_unknown_post.status, 404,
+        "POST to an unknown path must return 404"
+    );
     Ok(())
 }
 
@@ -371,14 +428,20 @@ async fn http_malformed_requests_are_rejected_without_reading_body() -> Result<(
         b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
     )
     .await?;
-    assert_eq!(missing_length.status, 411, "POST without Content-Length must return 411");
+    assert_eq!(
+        missing_length.status, 411,
+        "POST without Content-Length must return 411"
+    );
 
     let missing_type = raw_roundtrip(
         port,
         b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
     )
     .await?;
-    assert_eq!(missing_type.status, 400, "POST without application/json must return 400");
+    assert_eq!(
+        missing_type.status, 400,
+        "POST without application/json must return 400"
+    );
 
     let chunked = raw_roundtrip(
         port,
@@ -392,15 +455,26 @@ async fn http_malformed_requests_are_rejected_without_reading_body() -> Result<(
         b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nBadHeaderWithoutColon\r\n\r\n",
     )
     .await?;
-    assert_eq!(garbage_header.status, 400, "garbage headers must return 400");
+    assert_eq!(
+        garbage_header.status, 400,
+        "garbage headers must return 400"
+    );
 
-    let unknown_method =
-        raw_roundtrip(port, b"PUT /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-            .await?;
-    assert_eq!(unknown_method.status, 405, "unknown methods must return 405");
+    let unknown_method = raw_roundtrip(
+        port,
+        b"PUT /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    )
+    .await?;
+    assert_eq!(
+        unknown_method.status, 405,
+        "unknown methods must return 405"
+    );
 
     let liveness = post_json(port, &json!({"jsonrpc":"2.0","id":80,"method":"ping"})).await?;
-    assert_eq!(liveness.status, 200, "control request must still work before version probe");
+    assert_eq!(
+        liveness.status, 200,
+        "control request must still work before version probe"
+    );
     let http10 = raw_roundtrip(
         port,
         b"POST /mcp HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
@@ -423,7 +497,10 @@ async fn http_malformed_requests_are_rejected_without_reading_body() -> Result<(
         b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 134217728\r\nConnection: close\r\n\r\n",
     )
     .await?;
-    assert_eq!(giant.status, 413, "giant Content-Length must return 413 without reading a body");
+    assert_eq!(
+        giant.status, 413,
+        "giant Content-Length must return 413 without reading a body"
+    );
 
     let body = serde_json::to_vec(&initialize_request(90, "2025-06-18"))?;
     let head = format!(
@@ -435,7 +512,9 @@ async fn http_malformed_requests_are_rejected_without_reading_body() -> Result<(
 
     let after = http_initialize(port, 91, "2025-06-18").await?;
     assert_eq!(
-        after.pointer("/result/protocolVersion").and_then(Value::as_str),
+        after
+            .pointer("/result/protocolVersion")
+            .and_then(Value::as_str),
         Some("2025-06-18"),
         "facade must stay usable after malformed requests"
     );
@@ -453,21 +532,31 @@ async fn http_daemon_restart_serves_a_new_generation() -> Result<()> {
     )
     .await?;
     assert_eq!(
-        first.json()?.pointer("/result/structuredContent/generation").and_then(Value::as_u64),
+        first
+            .json()?
+            .pointer("/result/structuredContent/generation")
+            .and_then(Value::as_u64),
         Some(1)
     );
     daemon.kill().await?;
 
     let replacement = HttpDaemon::spawn(&setup.config).await?;
     let init = http_initialize(replacement.port, 1, "2025-11-25").await?;
-    assert_eq!(init.pointer("/result/protocolVersion").and_then(Value::as_str), Some("2025-06-18"));
+    assert_eq!(
+        init.pointer("/result/protocolVersion")
+            .and_then(Value::as_str),
+        Some("2025-06-18")
+    );
     let second = post_json(
         replacement.port,
         &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"health","arguments":{}}}),
     )
     .await?;
     assert_eq!(
-        second.json()?.pointer("/result/structuredContent/generation").and_then(Value::as_u64),
+        second
+            .json()?
+            .pointer("/result/structuredContent/generation")
+            .and_then(Value::as_u64),
         Some(2),
         "restarted daemon must own a new backend generation"
     );
@@ -490,7 +579,10 @@ async fn http_non_loopback_bind_is_rejected() -> Result<()> {
         .kill_on_drop(true)
         .output()
         .await?;
-    assert!(!output.status.success(), "non-loopback HTTP bind must fail closed");
+    assert!(
+        !output.status.success(),
+        "non-loopback HTTP bind must fail closed"
+    );
     Ok(())
 }
 
@@ -520,8 +612,14 @@ async fn http_host_origin_and_bearer_auth_guards_enforce_security() -> Result<()
     let mut req = no_auth.into_bytes();
     req.extend_from_slice(&list_body);
     let resp = raw_roundtrip(daemon.port, &req).await?;
-    assert_eq!(resp.status, 401, "POST without Authorization must return 401");
-    assert!(resp.body.is_empty(), "401 response must not leak tool catalog");
+    assert_eq!(
+        resp.status, 401,
+        "POST without Authorization must return 401"
+    );
+    assert!(
+        resp.body.is_empty(),
+        "401 response must not leak tool catalog"
+    );
 
     // 2. Unauthenticated GET /mcp and DELETE /mcp -> 401 Unauthorized
     let unauth_get = raw_roundtrip(
@@ -530,7 +628,10 @@ async fn http_host_origin_and_bearer_auth_guards_enforce_security() -> Result<()
             .as_bytes(),
     )
     .await?;
-    assert_eq!(unauth_get.status, 401, "GET without Authorization must return 401");
+    assert_eq!(
+        unauth_get.status, 401,
+        "GET without Authorization must return 401"
+    );
 
     // 3. Wrong Bearer token -> 401 Unauthorized
     let bad_auth = format!(
@@ -550,7 +651,10 @@ async fn http_host_origin_and_bearer_auth_guards_enforce_security() -> Result<()
     let mut req = evil_origin.into_bytes();
     req.extend_from_slice(&list_body);
     let resp = raw_roundtrip(daemon.port, &req).await?;
-    assert_eq!(resp.status, 403, "external Origin must return 403 even with valid token");
+    assert_eq!(
+        resp.status, 403,
+        "external Origin must return 403 even with valid token"
+    );
 
     // 5. DNS-rebinding Host (even with valid Bearer token) -> 403 Forbidden
     let evil_host = format!(
@@ -560,7 +664,10 @@ async fn http_host_origin_and_bearer_auth_guards_enforce_security() -> Result<()
     let mut req = evil_host.into_bytes();
     req.extend_from_slice(&list_body);
     let resp = raw_roundtrip(daemon.port, &req).await?;
-    assert_eq!(resp.status, 403, "non-loopback Host must return 403 even with valid token");
+    assert_eq!(
+        resp.status, 403,
+        "non-loopback Host must return 403 even with valid token"
+    );
 
     // 6. Missing Host header -> 400 Bad Request
     let missing_host = format!(
@@ -580,10 +687,15 @@ async fn http_host_origin_and_bearer_auth_guards_enforce_security() -> Result<()
     let mut req = valid_req.into_bytes();
     req.extend_from_slice(&list_body);
     let resp = raw_roundtrip(daemon.port, &req).await?;
-    assert_eq!(resp.status, 200, "valid Bearer token + loopback Host must return 200");
+    assert_eq!(
+        resp.status, 200,
+        "valid Bearer token + loopback Host must return 200"
+    );
     let body = resp.json()?;
     assert!(
-        body.pointer("/result/tools").and_then(Value::as_array).is_some(),
+        body.pointer("/result/tools")
+            .and_then(Value::as_array)
+            .is_some(),
         "authorized tools/list must return tool catalog: {body}"
     );
 
@@ -623,7 +735,10 @@ async fn http_auth_token_file_rejects_non_0600_permissions() -> Result<()> {
         .kill_on_drop(true)
         .output()
         .await?;
-    assert!(!output.status.success(), "0644 token file must fail closed at startup");
+    assert!(
+        !output.status.success(),
+        "0644 token file must fail closed at startup"
+    );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("0600"),
