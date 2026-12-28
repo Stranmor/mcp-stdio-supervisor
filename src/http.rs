@@ -1117,7 +1117,7 @@ mod tests {
         )
         .await
         .expect("header timeout must return 408 cleanly");
-        drop(writer_h);
+        drop((reader_h, writer_h));
         let mut resp_h = String::new();
         client_head
             .read_to_string(&mut resp_h)
@@ -1149,7 +1149,7 @@ mod tests {
         )
         .await
         .expect("body timeout must return 408 cleanly");
-        drop(writer_b);
+        drop((reader_b, writer_b));
         let mut resp_b = String::new();
         client_body
             .read_to_string(&mut resp_b)

@@ -863,16 +863,27 @@ mod tests {
     #[tokio::test]
     async fn broker_signal_shutdown_preempts_detached_daemon_recycle_without_sigkill() {
         let dir = tempfile::tempdir().expect("tempdir");
-        // Spawn a child that traps and ignores SIGTERM so recycle_detached_daemon enters its 2s wait loop.
+        // Spawn a child that traps and ignores SIGTERM and announces readiness before sleeping,
+        // guaranteeing SIG_IGN is installed before recycle_detached_daemon sends SIGTERM.
         let mut child = Command::new("/bin/sh")
             .arg("-c")
-            .arg("trap '' TERM; sleep 60")
+            .arg("trap '' TERM; printf 'ready\\n'; sleep 60")
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
             .expect("spawn sigterm-ignoring process");
+        let mut ready_reader = BufReader::new(child.stdout.take().expect("child stdout"));
+        let mut ready_line = String::new();
+        timeout(
+            Duration::from_secs(2),
+            ready_reader.read_line(&mut ready_line),
+        )
+        .await
+        .expect("child readiness timeout")
+        .expect("read child readiness");
+        assert_eq!(ready_line.trim(), "ready");
         let pid = child.id().expect("child pid");
         let pid_file = dir.path().join("daemon.lock");
         std::fs::write(&pid_file, format!("{pid}\n")).expect("write pid file");
