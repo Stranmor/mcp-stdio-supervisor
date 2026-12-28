@@ -1091,7 +1091,9 @@ mod tests {
             json!({"jsonrpc":"2.0","id":{"a":1},"method":"tools/list"}),
             json!({"jsonrpc":"2.0","id":true,"method":"tools/list"}),
         ] {
-            let err = parse_request(&bad).expect_err("non-conforming id must fail parse_request");
+            let err = parse_request(&bad)
+                .err()
+                .expect("non-conforming id must fail parse_request");
             let reply = invalid_client_request_error(&bad, &err);
             assert_eq!(
                 reply.pointer("/error/code").and_then(Value::as_i64),
@@ -1105,7 +1107,9 @@ mod tests {
         }
 
         let missing_method = json!({"jsonrpc":"2.0","id":"req-9"});
-        let err = parse_request(&missing_method).expect_err("missing method must fail");
+        let err = parse_request(&missing_method)
+            .err()
+            .expect("missing method must fail");
         let reply = invalid_client_request_error(&missing_method, &err);
         assert_eq!(reply.get("id"), Some(&json!("req-9")));
     }

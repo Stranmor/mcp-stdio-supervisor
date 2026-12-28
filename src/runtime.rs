@@ -1176,6 +1176,8 @@ mod tests {
 
     #[tokio::test]
     async fn tools_list_changed_invalidates_catalog_and_tools_list_error_sets_catalog_complete() {
+        use std::os::unix::fs::PermissionsExt;
+
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
             .expect("chmod 700");

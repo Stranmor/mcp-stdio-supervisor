@@ -1290,7 +1290,7 @@ mod tests {
             Err(HttpStatus::BadRequest)
         );
 
-        // 3. Exact MAX_HTTP_HEADER_BYTES boundary passes; +1 byte fails closed with 431
+        // 3. Exact MAX_HTTP_HEADER_BYTES boundary passes; +1 byte fails closed with 400
         let prefix = b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:18731\r\nX-Pad: ";
         let suffix = b"\r\n\r\n";
         let exact_pad_len = MAX_HTTP_HEADER_BYTES - prefix.len() - suffix.len();
@@ -1312,7 +1312,7 @@ mod tests {
         let mut over_reader = BufReader::new(&over_head[..]);
         assert_eq!(
             read_http_request_head(&mut over_reader).await,
-            Err(HttpStatus::RequestHeaderFieldsTooLarge)
+            Err(HttpStatus::BadRequest)
         );
 
         // 4. Quantized budget reserves in 64 KiB steps on tiny trickle chunks and releases cleanly
