@@ -1,0 +1,136 @@
+# `mcp-stdio-supervisor`
+
+**Crash-resilient Rust stdio supervisor, multi-client Unix-socket broker, and hardened loopback Streamable HTTP facade for stateful MCP (Model Context Protocol) backends.**
+
+[![CI](https://github.com/Stranmor/mcp-stdio-supervisor/actions/workflows/ci.yml/badge.svg)](https://github.com/Stranmor/mcp-stdio-supervisor/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+## Why This Exists
+
+Most MCP servers speak JSON-RPC over `stdio` and assume a single long-lived parent process. In real agent deployments—browsers, messaging sessions, hardware bridges, or stateful database pools—that breaks in five predictable ways:
+
+1. **One process per agent collides on exclusive sessions.** Spawning N copies of an account-bound or browser-bound MCP backend corrupts session locks or gets accounts rate-limited.
+2. **Backend crashes kill every client session.** A wedged child process or an in-place binary upgrade severs every connected agent's stdio pipe.
+3. **Blind retries corrupt external state.** Automatically replaying a crashed `tools/call` can double-send messages or double-charge APIs if the backend died after executing the side effect.
+4. **Slow tool calls freeze new client startups.** While one client runs a 60-second scrape or download, new agents hanging on `initialize` or `tools/list` time out and mark the server dead.
+5. **Protocol-version arrival races.** If an older diagnostic client connects first, it can pin the shared backend to an older MCP protocol generation and break newer clients.
+
+`mcp-stdio-supervisor` solves all five at the transport boundary in a single dependency-light Rust binary (`edition = 2024`, Tokio).
+
+## Core Guarantees
+
+- **Fail-closed replay policy (read-only only):** Learns `annotations.readOnlyHint` dynamically from the backend's `tools/list` response. After a backend restart, only proven read-only calls (`initialize`, `ping`, `tools/list`, `resources/list`, `prompts/list`, and tools explicitly annotated `readOnlyHint: true`) are replayed once. Non-read-only mutations are **never** blindly replayed—if a receipt is lost mid-flight, the supervisor returns an explicit JSON-RPC error (`-32080`) stating that the mutation outcome is unknown.
+- **Lock-free control-plane cache:** Once the shared backend finishes handshake and `tools/list`, the daemon serves `initialize`, `notifications/initialized`, and `tools/list` from an `RwLock` cache without acquiring the backend execution mutex. Long-running tool calls never stall new agent handshakes.
+- **Canonical protocol-version pinning:** Optional `backend.protocol_version` enforces a single deterministic MCP protocol version regardless of client arrival order, normalizing reconnect bootstraps for every client.
+- **Dual-deadline recycling + PID-verified detached daemon recovery:** Fast ceiling for read-only calls (default `45s`, configurable via `MCP_SUPERVISOR_READ_ONLY_DEADLINE_SECS`) vs. mutating ceiling (default `240s`, `MCP_SUPERVISOR_REQUEST_DEADLINE_SECS`). Optional `detached_daemon_pid_file` lets the supervisor recycle a wedged detached backend daemon **only after verifying `/proc/<pid>/cmdline`** against configured executable markers so a recycled OS PID is never signalled.
+- **Hardened loopback-only Streamable HTTP (`POST /mcp`):** `--daemon --http 127.0.0.1:<port>` exposes the same shared backend over stateless HTTP/1.1 with:
+  - Fail-closed loopback-only bind validation (`127.0.0.0/8` or `::1` only).
+  - Strict `Host` header validation against DNS rebinding (`127.0.0.1`, `localhost`, `[::1]` with matching port).
+  - Optional `0600` static Bearer token file (`--http-auth-token-file` or `broker.http_auth_token_file`) with constant-time comparison.
+  - Strict HTTP/1.1 parser rejecting `Transfer-Encoding: chunked`, duplicate/non-numeric `Content-Length`, batches, malformed headers, and frames over `64 MiB`.
+- **In-memory secret resolution (`zeroize`):** Supports clean environment isolation (`clear: true`), explicit env inheritance, exact `dotenv` keys, and `sops` decryption into `zeroize::Zeroizing<String>` buffers—rejecting secret-looking keys placed in static JSON config.
+- **Bounded graceful shutdown:** `SIGTERM`/`SIGINT` enforces a hard 5-second shutdown deadline and reaps abandoned child processes cleanly so service managers never hang in `stop-sigterm`.
+
+## Architecture Overview
+
+```mermaid
+flowchart LR
+  C1["Agent A (stdio --client)"] -->|Unix Socket| D["mcp-stdio-supervisor (--daemon)"]
+  C2["Agent B (stdio --client)"] -->|Unix Socket| D
+  C3["HTTP Client (POST /mcp)"] -->|Loopback HTTP/1.1| D
+
+  subgraph D["mcp-stdio-supervisor (--daemon)"]
+    Cache["RwLock Control-Plane Cache\n(initialize, tools/list)"]
+    Policy["Replay & Mutation Policy\n(readOnlyHint + -32080/-32081/-32082)"]
+    Mutex["Serialized Backend Mutex\n(45s RO / 240s Mutating Deadlines)"]
+  end
+
+  D -->|stdio JSON-RPC| B["Stateful MCP Backend\n(Auto-restarted + Re-bootstrapped)"]
+```
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for wire framing, HTTP/1.1 contract details, error code semantics, and recovery state transitions.
+
+## Quickstart
+
+### Build & Test
+
+Requires Rust `1.85+` (Edition 2024) on Linux/Unix.
+
+```bash
+cargo test --locked
+cargo build --release
+```
+
+### Configuration (`supervisor.json`)
+
+```json
+{
+  "version": 1,
+  "backend": {
+    "executable": "/usr/local/bin/my-mcp-server",
+    "args": ["--stdio"],
+    "protocol_version": "2025-11-25",
+    "detached_daemon_pid_file": "/run/user/1000/my-mcp/daemon.lock",
+    "detached_daemon_markers": ["my-mcp-server"]
+  },
+  "environment": {
+    "clear": true,
+    "inherit": ["PATH", "HOME"],
+    "static": {
+      "MY_MCP_LOG_LEVEL": "info"
+    },
+    "dotenv": [
+      {
+        "path": "/etc/my-mcp/secrets.env",
+        "keys": ["API_TOKEN"]
+      }
+    ]
+  },
+  "exclusive_locks": ["/run/user/1000/my-mcp/session.lock"],
+  "policy": {
+    "deny_non_read_only_tools": false
+  },
+  "broker": {
+    "socket_path": "/run/user/1000/my-mcp/broker.sock",
+    "lock_path": "/run/user/1000/my-mcp/broker.lock",
+    "connect_timeout_ms": 10000
+  }
+}
+```
+
+### Operating Modes
+
+```bash
+# 1. Validate config, file permissions, and secret references without launching the backend
+mcp-stdio-supervisor --config supervisor.json --check
+
+# 2. Standalone single-client stdio supervisor (auto-restarts backend transparently)
+mcp-stdio-supervisor --config supervisor.json
+
+# 3. Shared multi-client daemon (Unix socket + optional loopback Streamable HTTP)
+mcp-stdio-supervisor --config supervisor.json --daemon --http 127.0.0.1:18731
+
+# 4. Stdio client proxy attached to the shared daemon
+mcp-stdio-supervisor --config supervisor.json --client
+```
+
+### Error Codes
+
+| Code | Constant | Meaning |
+| --- | --- | --- |
+| `-32080` | `SUPERVISOR_BACKEND_ERROR` | Backend crashed, timed out, or failed after safe replay; for mutations, explicitly reports that the outcome is **unknown** and was **not replayed**. |
+| `-32081` | `SUPERVISOR_POLICY_ERROR` | Request blocked by `policy.deny_non_read_only_tools = true` (unannotated tools fail closed as mutating). |
+| `-32082` | `SUPERVISOR_PROTOCOL_ERROR` | Malformed JSON-RPC envelope or broker protocol mismatch. |
+
+## Verification Suite
+
+The test suite exercises real child processes (`mcp-stdio-supervisor-fixture`), Unix sockets, loopback TCP, `SIGTERM` reaping, and property-based tests (`proptest`):
+
+- `src/main.rs` unit + `proptest` tests: secret-name guard, loopback/Host validation, HTTP parser fuzzing, protocol-version normalization, read-only classification.
+- `tests/recovery.rs`: transparent backend crash recovery, read-only replay-once, mutation unknown-outcome protection, `deny_non_read_only_tools` fail-closed enforcement, `sops`/dotenv secret handling.
+- `tests/broker.rs`: multi-client serialization, lock-free control-plane cache during slow tool calls, daemon generation reconnect, strict cold-start auto-bootstrap, bounded `SIGTERM` shutdown, and `/proc/<pid>/cmdline`-guarded detached daemon recycling.
+- `tests/http.rs`: strict HTTP/1.1 framing, DNS rebinding `Host` rejections, `0600` Bearer auth enforcement, `405`/`204`/`404` contract, chunked/batch/oversized rejection, and concurrent client isolation.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
