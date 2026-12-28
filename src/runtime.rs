@@ -319,7 +319,6 @@ impl Runtime {
         let mut seen_cursors = HashSet::new();
         let mut merged_read_only = HashSet::new();
         let mut first_page: Option<Value> = None;
-        let mut pages_fetched = 0_usize;
 
         for page in 0..MAX_TOOLS_LIST_PAGES {
             let tools_id = self.allocate_backend_id();
@@ -344,7 +343,6 @@ impl Runtime {
                         .is_some_and(|resp| resp.get("error").is_none()) =>
                 {
                     let tools_response = tools_exchange.response.expect("checked above");
-                    pages_fetched = page + 1;
                     merged_read_only.extend(read_only_tools(&tools_response));
                     let next_cursor = tools_response
                         .pointer("/result/nextCursor")
@@ -369,7 +367,7 @@ impl Runtime {
                         }
                         Some(repeated) => {
                             warn!(
-                                pages = pages_fetched,
+                                pages = page + 1,
                                 cursor = %repeated,
                                 "backend tools/list returned a repeated nextCursor cycle; stopping pagination fail-closed"
                             );

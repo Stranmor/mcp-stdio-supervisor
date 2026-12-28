@@ -130,6 +130,7 @@ pub(crate) enum HttpMethod {
     Other,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct HttpRequestHead {
     pub method: HttpMethod,
     pub target: String,
