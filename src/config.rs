@@ -138,7 +138,7 @@ fn default_connect_timeout_ms() -> u64 {
     10_000
 }
 
-fn current_euid() -> u32 {
+pub(crate) fn current_euid() -> u32 {
     // SAFETY: geteuid has no preconditions and cannot fail on Unix.
     unsafe { libc::geteuid() }
 }
