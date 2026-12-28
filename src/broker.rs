@@ -737,6 +737,21 @@ async fn connect_broker_with_systemctl(
         .with_context(|| format!("connect broker socket {}", broker.socket_path.display()))
 }
 
+fn sanitize_error_id(request: &Value) -> &Value {
+    match request.get("id") {
+        Some(id @ (Value::String(_) | Value::Number(_) | Value::Null)) => id,
+        _ => &Value::Null,
+    }
+}
+
+fn invalid_client_request_error(request: &Value, error: &anyhow::Error) -> Value {
+    json_rpc_error_value(
+        sanitize_error_id(request),
+        -32_600,
+        format!("invalid JSON-RPC request: {error}"),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -1113,19 +1128,4 @@ mod tests {
         let reply = invalid_client_request_error(&missing_method, &err);
         assert_eq!(reply.get("id"), Some(&json!("req-9")));
     }
-}
-
-fn sanitize_error_id(request: &Value) -> &Value {
-    match request.get("id") {
-        Some(id @ (Value::String(_) | Value::Number(_) | Value::Null)) => id,
-        _ => &Value::Null,
-    }
-}
-
-fn invalid_client_request_error(request: &Value, error: &anyhow::Error) -> Value {
-    json_rpc_error_value(
-        sanitize_error_id(request),
-        -32_600,
-        format!("invalid JSON-RPC request: {error}"),
-    )
 }
