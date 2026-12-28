@@ -1043,15 +1043,11 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_paginated_tool_catalog_stops_fail_closed_on_repeated_cursor_and_page_cap() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().expect("tempdir");
 
         // 1. Repeated cursor cycle: page 1 returns cursor "loop-1", page 2 returns cursor "loop-1" again.
         let cycle_script = dir.path().join("cursor-cycle.sh");
-        std::fs::write(
-            &cycle_script,
-            "#!/bin/sh\n\
+        let cycle_body = "#!/bin/sh\n\
              while IFS= read -r line; do\n\
                id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\"\\1\"/p')\n\
                case \"$line\" in\n\
@@ -1066,11 +1062,16 @@ mod tests {
                    fi\n\
                    ;;\n\
                esac\n\
-             done\n",
-        )
-        .expect("write cycle script");
-        std::fs::set_permissions(&cycle_script, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod 0755");
+             done\n";
+        let cycle_status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("printf '%s' \"$1\" > \"$2\" && chmod 0755 \"$2\"")
+            .arg("--")
+            .arg(cycle_body)
+            .arg(&cycle_script)
+            .status()
+            .expect("write cycle script");
+        assert!(cycle_status.success(), "write cycle script failed");
 
         let mut rt_cycle = Runtime::new(SupervisorConfig {
             version: CONFIG_VERSION,
@@ -1098,9 +1099,7 @@ mod tests {
 
         // 2. Unbounded unique cursors (> MAX_TOOLS_LIST_PAGES = 64): stops at exactly 64 pages fail-closed.
         let cap_script = dir.path().join("cursor-cap.sh");
-        std::fs::write(
-            &cap_script,
-            "#!/bin/sh\n\
+        let cap_body = "#!/bin/sh\n\
              page=0\n\
              while IFS= read -r line; do\n\
                id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\"\\1\"/p')\n\
@@ -1113,11 +1112,16 @@ mod tests {
                    printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"tools\":[{\"name\":\"ro_%d\",\"annotations\":{\"readOnlyHint\":true}}],\"nextCursor\":\"c_%d\"}}\\n' \"$id\" \"$page\" \"$page\"\n\
                    ;;\n\
                esac\n\
-             done\n",
-        )
-        .expect("write cap script");
-        std::fs::set_permissions(&cap_script, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod 0755");
+             done\n";
+        let cap_status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("printf '%s' \"$1\" > \"$2\" && chmod 0755 \"$2\"")
+            .arg("--")
+            .arg(cap_body)
+            .arg(&cap_script)
+            .status()
+            .expect("write cap script");
+        assert!(cap_status.success(), "write cap script failed");
 
         let mut rt_cap = Runtime::new(SupervisorConfig {
             version: CONFIG_VERSION,

@@ -814,19 +814,22 @@ mod tests {
             .expect("chmod 0600");
 
         let mock_sops = dir.path().join("mock-sops.sh");
-        std::fs::write(
-            &mock_sops,
-            "#!/bin/sh\n\
+        let script_body = "#!/bin/sh\n\
              set -eu\n\
              if [ \"$1\" != \"--decrypt\" ] || [ \"$2\" != \"--input-type\" ] || [ \"$3\" != \"yaml\" ] || [ \"$4\" != \"--extract\" ] || [ \"$5\" != '[\"API_TOKEN\"]' ] || [ \"$6\" != \"/dev/stdin\" ]; then\n\
                echo \"unexpected args: $*\" >&2\n\
                exit 2\n\
              fi\n\
-             sed -n 's/^API_TOKEN:[[:space:]]*//p'\n",
-        )
-        .expect("write mock sops");
-        std::fs::set_permissions(&mock_sops, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod 0755");
+             sed -n 's/^API_TOKEN:[[:space:]]*//p'\n";
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("printf '%s' \"$1\" > \"$2\" && chmod 0755 \"$2\"")
+            .arg("--")
+            .arg(script_body)
+            .arg(&mock_sops)
+            .status()
+            .expect("write mock sops");
+        assert!(status.success(), "write mock sops failed");
 
         let env_cfg = EnvironmentConfig {
             sops: vec![SopsSource {

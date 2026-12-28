@@ -352,16 +352,19 @@ mod tests {
     async fn backend_exchange_fails_closed_when_unsolicited_notifications_exceed_cap() {
         let dir = tempfile::tempdir().expect("tempdir");
         let script = dir.path().join("noisy-backend.sh");
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\nread _req\ni=0\nwhile [ \"$i\" -lt {} ]; do\n  printf '{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{{\"i\":%d}}}}\\n' \"$i\"\n  i=$((i + 1))\ndone\nprintf '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{}}}}\\n'\n",
-                MAX_EXCHANGE_NOTIFICATIONS + 5
-            ),
-        )
-        .expect("write script");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod 0755");
+        let script_body = format!(
+            "#!/bin/sh\nread _req\ni=0\nwhile [ \"$i\" -lt {} ]; do\n  printf '{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{{\"i\":%d}}}}\\n' \"$i\"\n  i=$((i + 1))\ndone\nprintf '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{}}}}\\n'\n",
+            MAX_EXCHANGE_NOTIFICATIONS + 5
+        );
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("printf '%s' \"$1\" > \"$2\" && chmod 0755 \"$2\"")
+            .arg("--")
+            .arg(&script_body)
+            .arg(&script)
+            .status()
+            .expect("write script");
+        assert!(status.success(), "write noisy backend script failed");
 
         let cfg = SupervisorConfig {
             version: CONFIG_VERSION,

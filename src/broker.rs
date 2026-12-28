@@ -940,21 +940,34 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let sock_path = dir.path().join("auto.sock");
         let args_log = dir.path().join("systemctl-args.txt");
+        let args_tmp = dir.path().join("systemctl-args.tmp");
         let fake_systemctl = dir.path().join("fake-systemctl.sh");
-        std::fs::write(
-            &fake_systemctl,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" > {}\nexit 0\n",
-                args_log.display()
-            ),
-        )
-        .expect("write fake systemctl");
-        std::fs::set_permissions(&fake_systemctl, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod 0755");
+        // Write the executable script from a short-lived child process so this
+        // multi-threaded test process never holds an O_WRONLY FD across sibling
+        // fork() calls (eliminating Linux ETXTBSY races in parallel `cargo test`).
+        let script_body = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}' && mv '{}' '{}'\nexit 0\n",
+            args_tmp.display(),
+            args_tmp.display(),
+            args_log.display(),
+        );
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("printf '%s' \"$1\" > \"$2\" && chmod 0755 \"$2\"")
+            .arg("--")
+            .arg(&script_body)
+            .arg(&fake_systemctl)
+            .status()
+            .expect("create fake systemctl script");
+        assert!(status.success(), "create fake systemctl script failed");
 
         let sock_for_binder = sock_path.clone();
+        let args_log_for_binder = args_log.clone();
         let binder = tokio::spawn(async move {
-            sleep(Duration::from_millis(120)).await;
+            let wait_deadline = Instant::now() + Duration::from_secs(2);
+            while !args_log_for_binder.exists() && Instant::now() < wait_deadline {
+                sleep(Duration::from_millis(10)).await;
+            }
             let listener = UnixListener::bind(&sock_for_binder).expect("bind socket");
             let (_stream, _) = listener.accept().await.expect("accept client");
         });
@@ -962,7 +975,7 @@ mod tests {
         let broker_cfg = BrokerConfig {
             socket_path: sock_path.clone(),
             lock_path: dir.path().join("auto.lock"),
-            connect_timeout_ms: 2_000,
+            connect_timeout_ms: 3_000,
             systemd_unit: Some("mcp-test-broker.service".to_string()),
             http_auth_token_file: None,
         };
