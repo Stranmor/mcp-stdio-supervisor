@@ -498,6 +498,7 @@ pub async fn resolve_environment(config: &EnvironmentConfig) -> Result<ResolvedE
     resolve_environment_with_sops_options(config, Path::new("sops"), DEFAULT_SOPS_TIMEOUT).await
 }
 
+#[cfg(test)]
 async fn resolve_environment_with_sops_bin(
     config: &EnvironmentConfig,
     sops_bin: &Path,
@@ -599,8 +600,8 @@ async fn run_bounded_sops(
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("run SOPS for {}", source.path.display()))?;
-    let mut stdout_pipe = child.stdout.take().context("capture SOPS stdout pipe")?;
-    let mut stderr_pipe = child.stderr.take().context("capture SOPS stderr pipe")?;
+    let stdout_pipe = child.stdout.take().context("capture SOPS stdout pipe")?;
+    let stderr_pipe = child.stderr.take().context("capture SOPS stderr pipe")?;
 
     let collected = tokio::time::timeout(sops_timeout, async {
         let read_out = async {

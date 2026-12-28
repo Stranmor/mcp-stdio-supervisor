@@ -135,13 +135,31 @@ async fn wait_until_http(child: &mut Child, port: u16) -> Result<()> {
                 "HTTP facade exited before opening 127.0.0.1:{port} ({status})"
             ));
         }
-        if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
-            if let Some(status) = child.try_wait()? {
-                return Err(anyhow!(
-                    "HTTP facade exited while probing 127.0.0.1:{port} ({status})"
-                ));
+        if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)).await {
+            let self_connected = stream
+                .local_addr()
+                .map(|addr| addr.port() == port)
+                .unwrap_or(false);
+            if !self_connected
+                && stream
+                    .write_all(b"GET /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                    .await
+                    .is_ok()
+            {
+                let mut probe = Vec::new();
+                if matches!(
+                    timeout(Duration::from_millis(500), stream.read_to_end(&mut probe)).await,
+                    Ok(Ok(_))
+                ) && probe.starts_with(b"HTTP/1.1 ")
+                {
+                    if let Some(status) = child.try_wait()? {
+                        return Err(anyhow!(
+                            "HTTP facade exited while probing 127.0.0.1:{port} ({status})"
+                        ));
+                    }
+                    return Ok(());
+                }
             }
-            return Ok(());
         }
         if Instant::now() >= deadline {
             return Err(anyhow!("HTTP facade did not open 127.0.0.1:{port}"));
