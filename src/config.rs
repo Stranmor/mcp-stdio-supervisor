@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{File, OpenOptions};
+use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -137,6 +138,40 @@ fn default_connect_timeout_ms() -> u64 {
     10_000
 }
 
+fn current_euid() -> u32 {
+    // SAFETY: geteuid has no preconditions and cannot fail on Unix.
+    unsafe { libc::geteuid() }
+}
+
+fn open_owner_only_regular_file(path: &Path, label: &str, require_absolute: bool) -> Result<File> {
+    if require_absolute {
+        anyhow::ensure!(path.is_absolute(), "{label} path must be absolute");
+    }
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = options
+        .open(path)
+        .with_context(|| format!("open {label} {}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("inspect {label} {}", path.display()))?;
+    anyhow::ensure!(
+        metadata.file_type().is_file(),
+        "{label} must be a regular file"
+    );
+    anyhow::ensure!(
+        metadata.uid() == current_euid(),
+        "{label} must be owned by the current user"
+    );
+    anyhow::ensure!(
+        metadata.mode() & 0o077 == 0,
+        "{label} must be owner-only (0600)"
+    );
+    Ok(file)
+}
+
 /// Resolved backend environment pairs held in `Zeroizing` memory until child spawn.
 pub struct ResolvedEnvironment(pub Vec<(String, Zeroizing<String>)>);
 
@@ -162,10 +197,29 @@ impl LeaseSet {
                 .write(true)
                 .create(true)
                 .truncate(false)
-                .mode(0o600);
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
             let file = options
                 .open(path)
                 .with_context(|| format!("open exclusive lock {}", path.display()))?;
+            let metadata = file
+                .metadata()
+                .with_context(|| format!("inspect exclusive lock {}", path.display()))?;
+            anyhow::ensure!(
+                metadata.file_type().is_file(),
+                "exclusive lock must be a regular file: {}",
+                path.display()
+            );
+            anyhow::ensure!(
+                metadata.uid() == current_euid(),
+                "exclusive lock must be owned by the current user: {}",
+                path.display()
+            );
+            anyhow::ensure!(
+                metadata.mode() & 0o077 == 0,
+                "exclusive lock must be owner-only (0600): {}",
+                path.display()
+            );
             file.try_lock_exclusive()
                 .with_context(|| format!("exclusive lock is already owned: {}", path.display()))?;
             files.push(file);
@@ -203,22 +257,17 @@ pub fn read_only_request_deadline_secs() -> u64 {
 /// Loads and validates a supervisor JSON config file, requiring a regular,
 /// non-symlink file with owner-only (`0600`) permissions.
 pub fn load_config(path: &Path) -> Result<SupervisorConfig> {
-    let metadata = std::fs::symlink_metadata(path)
-        .with_context(|| format!("inspect supervisor config {}", path.display()))?;
-    anyhow::ensure!(
-        metadata.file_type().is_file(),
-        "supervisor config must be a regular file"
-    );
-    anyhow::ensure!(
-        !metadata.file_type().is_symlink(),
-        "supervisor config must not be a symlink"
-    );
-    anyhow::ensure!(
-        metadata.mode() & 0o077 == 0,
-        "supervisor config must be owner-only (0600)"
-    );
-    let raw = std::fs::read_to_string(path)
+    const MAX_CONFIG_BYTES: usize = 1024 * 1024;
+    let file = open_owner_only_regular_file(path, "supervisor config", false)?;
+    let mut raw = String::new();
+    let bytes_read = file
+        .take((MAX_CONFIG_BYTES + 1) as u64)
+        .read_to_string(&mut raw)
         .with_context(|| format!("read supervisor config {}", path.display()))?;
+    anyhow::ensure!(
+        bytes_read <= MAX_CONFIG_BYTES,
+        "supervisor config exceeds maximum size of {MAX_CONFIG_BYTES} bytes"
+    );
     let config: SupervisorConfig = serde_json::from_str(&raw)
         .with_context(|| format!("parse supervisor config {}", path.display()))?;
     validate_config(&config)?;
@@ -245,6 +294,10 @@ pub fn validate_config(config: &SupervisorConfig) -> Result<()> {
     anyhow::ensure!(
         !metadata.file_type().is_symlink(),
         "backend executable must be immutable, not a symlink"
+    );
+    anyhow::ensure!(
+        metadata.mode() & 0o111 != 0,
+        "backend executable must have an execute bit set"
     );
     if let Some(cwd) = &config.backend.cwd {
         anyhow::ensure!(
@@ -315,7 +368,10 @@ pub fn validate_config(config: &SupervisorConfig) -> Result<()> {
             );
         }
         if let Some(token_file) = &broker.http_auth_token_file {
-            let _ = load_http_auth_token(token_file)?;
+            anyhow::ensure!(
+                token_file.is_absolute(),
+                "HTTP auth token file path must be absolute"
+            );
         }
     }
     Ok(())
@@ -324,27 +380,16 @@ pub fn validate_config(config: &SupervisorConfig) -> Result<()> {
 /// Loads a static HTTP Bearer token from an absolute, regular, non-symlink,
 /// owner-only (`0600`) file into `Zeroizing` memory.
 pub fn load_http_auth_token(path: &Path) -> Result<Zeroizing<String>> {
+    const MAX_TOKEN_FILE_BYTES: usize = 4096;
+    let file = open_owner_only_regular_file(path, "HTTP auth token file", true)?;
+    let mut raw = Zeroizing::new(String::new());
+    let bytes_read = file
+        .take((MAX_TOKEN_FILE_BYTES + 1) as u64)
+        .read_to_string(&mut raw)
+        .with_context(|| format!("read HTTP auth token file {}", path.display()))?;
     anyhow::ensure!(
-        path.is_absolute(),
-        "HTTP auth token file path must be absolute"
-    );
-    let metadata = std::fs::symlink_metadata(path)
-        .with_context(|| format!("inspect HTTP auth token file {}", path.display()))?;
-    anyhow::ensure!(
-        metadata.file_type().is_file(),
-        "HTTP auth token file must be a regular file"
-    );
-    anyhow::ensure!(
-        !metadata.file_type().is_symlink(),
-        "HTTP auth token file must not be a symlink"
-    );
-    anyhow::ensure!(
-        metadata.mode() & 0o077 == 0,
-        "HTTP auth token file must be owner-only (0600)"
-    );
-    let raw = Zeroizing::new(
-        std::fs::read_to_string(path)
-            .with_context(|| format!("read HTTP auth token file {}", path.display()))?,
+        bytes_read <= MAX_TOKEN_FILE_BYTES,
+        "HTTP auth token file exceeds maximum size of {MAX_TOKEN_FILE_BYTES} bytes"
     );
     let token = raw.trim_end_matches(['\r', '\n']);
     anyhow::ensure!(
@@ -360,21 +405,7 @@ pub fn load_http_auth_token(path: &Path) -> Result<Zeroizing<String>> {
 
 /// Validates that a secret source path is absolute, regular, non-symlink, and `0600`.
 pub fn validate_private_source(path: &Path, label: &str) -> Result<()> {
-    anyhow::ensure!(path.is_absolute(), "{label} path must be absolute");
-    let metadata = std::fs::symlink_metadata(path)
-        .with_context(|| format!("inspect {label} {}", path.display()))?;
-    anyhow::ensure!(
-        metadata.file_type().is_file(),
-        "{label} must be a regular file"
-    );
-    anyhow::ensure!(
-        !metadata.file_type().is_symlink(),
-        "{label} must not be a symlink"
-    );
-    anyhow::ensure!(
-        metadata.mode() & 0o077 == 0,
-        "{label} must be owner-only (0600)"
-    );
+    let _ = open_owner_only_regular_file(path, label, true)?;
     Ok(())
 }
 
@@ -394,8 +425,16 @@ pub(crate) fn validate_socket_path(path: &Path) -> Result<()> {
     let metadata = std::fs::symlink_metadata(parent)
         .with_context(|| format!("inspect broker socket parent {}", parent.display()))?;
     anyhow::ensure!(
+        !metadata.file_type().is_symlink(),
+        "broker socket parent must not be a symlink"
+    );
+    anyhow::ensure!(
         metadata.file_type().is_dir(),
         "broker socket parent must be a directory"
+    );
+    anyhow::ensure!(
+        metadata.uid() == current_euid(),
+        "broker socket parent must be owned by the current user"
     );
     anyhow::ensure!(
         metadata.mode() & 0o077 == 0,
@@ -453,12 +492,10 @@ pub async fn resolve_environment(config: &EnvironmentConfig) -> Result<ResolvedE
         values.insert(key.clone(), Zeroizing::new(value.clone()));
     }
     for source in &config.dotenv {
-        validate_private_source(&source.path, "dotenv source")?;
+        let file = open_owner_only_regular_file(&source.path, "dotenv source", true)?;
         let selected = source.keys.iter().cloned().collect::<HashSet<_>>();
         let mut found = HashSet::new();
-        for item in dotenvy::from_path_iter(&source.path)
-            .with_context(|| format!("open dotenv source {}", source.path.display()))?
-        {
+        for item in dotenvy::from_read_iter(file) {
             let (key, value) =
                 item.with_context(|| format!("parse dotenv source {}", source.path.display()))?;
             if selected.contains(&key) {
@@ -580,6 +617,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let exec_path = dir.path().join("backend-bin");
         std::fs::write(&exec_path, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&exec_path, std::fs::Permissions::from_mode(0o755)).unwrap();
         let sops_path = dir.path().join("secrets.yaml");
         std::fs::write(&sops_path, "token: dummy\n").unwrap();
         std::fs::set_permissions(&sops_path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -611,6 +649,131 @@ mod tests {
                 validate_config(&cfg).is_err(),
                 "SOPS key {bad_key:?} must be rejected"
             );
+        }
+    }
+
+    #[test]
+    fn non_executable_backend_is_rejected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exec_path = dir.path().join("backend-not-exec");
+        std::fs::write(&exec_path, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&exec_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let cfg = SupervisorConfig {
+            version: CONFIG_VERSION,
+            backend: BackendConfig {
+                executable: exec_path,
+                args: Vec::new(),
+                cwd: None,
+                protocol_version: None,
+                detached_daemon_pid_file: None,
+                detached_daemon_markers: Vec::new(),
+            },
+            environment: EnvironmentConfig::default(),
+            exclusive_locks: Vec::new(),
+            policy: PolicyConfig::default(),
+            broker: None,
+        };
+        assert!(
+            validate_config(&cfg).is_err(),
+            "non-executable backend file must be rejected"
+        );
+    }
+
+    #[test]
+    fn exclusive_lock_rejects_symlinks_and_group_readable_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("target.lock");
+        std::fs::write(&target, "").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.path().join("symlink.lock");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(
+            LeaseSet::acquire(&[link]).is_err(),
+            "symlink exclusive lock must be rejected via O_NOFOLLOW"
+        );
+
+        let lax = dir.path().join("lax.lock");
+        std::fs::write(&lax, "").unwrap();
+        std::fs::set_permissions(&lax, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            LeaseSet::acquire(&[lax]).is_err(),
+            "group/world-readable exclusive lock must be rejected"
+        );
+    }
+
+    #[test]
+    fn validate_config_does_not_open_daemon_only_http_auth_token_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_dir = dir.path().join("run");
+        std::fs::create_dir_all(&sock_dir).unwrap();
+        std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let exec_path = dir.path().join("backend-bin");
+        std::fs::write(&exec_path, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&exec_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg = SupervisorConfig {
+            version: CONFIG_VERSION,
+            backend: BackendConfig {
+                executable: exec_path,
+                args: Vec::new(),
+                cwd: None,
+                protocol_version: None,
+                detached_daemon_pid_file: None,
+                detached_daemon_markers: Vec::new(),
+            },
+            environment: EnvironmentConfig::default(),
+            exclusive_locks: Vec::new(),
+            policy: PolicyConfig::default(),
+            broker: Some(BrokerConfig {
+                socket_path: sock_dir.join("broker.sock"),
+                lock_path: sock_dir.join("broker.lock"),
+                connect_timeout_ms: 1_000,
+                systemd_unit: None,
+                http_auth_token_file: Some(dir.path().join("unreadable-daemon-only.token")),
+            }),
+        };
+        validate_config(&cfg).expect(
+            "validate_config must only require an absolute path for http_auth_token_file so --client and direct stdio do not fail on daemon-only token files",
+        );
+    }
+
+    mod config_pbt {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(256))]
+
+            #[test]
+            fn pbt_valid_env_keys_pass_and_secret_suffixes_are_flagged(
+                prefix in "[A-Z][A-Z0-9_]{0,14}",
+                suffix in prop_oneof![
+                    Just("TOKEN"),
+                    Just("SECRET"),
+                    Just("PASSWORD"),
+                    Just("PASSWD"),
+                    Just("API_HASH"),
+                    Just("PRIVATE_KEY"),
+                    Just("COOKIE"),
+                    Just("KEY"),
+                    Just("HASH"),
+                ],
+            ) {
+                let key = format!("{prefix}_{suffix}");
+                prop_assert!(validate_env_key(&key).is_ok());
+                prop_assert!(looks_secret_bearing(&key));
+            }
+
+            #[test]
+            fn pbt_lowercase_or_punctuation_env_keys_are_rejected(
+                head in "[A-Z0-9_]{0,8}",
+                bad in prop_oneof!["[a-z]", Just("-".to_string()), Just(" ".to_string()), Just("=".to_string()), Just("\n".to_string())],
+                tail in "[A-Z0-9_]{0,8}",
+            ) {
+                let key = format!("{head}{bad}{tail}");
+                prop_assert!(validate_env_key(&key).is_err());
+            }
         }
     }
 }

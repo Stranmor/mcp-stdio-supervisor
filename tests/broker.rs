@@ -1,3 +1,5 @@
+mod common;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -173,7 +175,7 @@ fn test_config() -> Result<TestConfig> {
     let value = json!({
         "version": 1,
         "backend": {
-            "executable": env!("CARGO_BIN_EXE_mcp-stdio-supervisor-fixture"),
+            "executable": common::fixture_bin(),
             "args": [],
             "protocol_version": "2025-06-18"
         },
@@ -848,6 +850,108 @@ async fn unrelated_pid_in_detached_daemon_lock_is_not_signalled() -> Result<()> 
     let _ = unrelated.wait().await;
     let _ = daemon.start_kill();
     let _ = daemon.wait().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn broker_client_succeeds_when_http_auth_token_file_is_daemon_only() -> Result<()> {
+    let setup = test_config()?;
+    let daemon = Daemon::spawn(&setup.config, &setup.socket).await?;
+
+    // Point `broker.http_auth_token_file` to a non-existent daemon-only path after
+    // daemon startup (simulating a client process that cannot read the HTTP auth secret).
+    let mut cfg: Value = serde_json::from_slice(&std::fs::read(&setup.config)?)?;
+    cfg["broker"]["http_auth_token_file"] = Value::String(
+        setup
+            ._temp
+            .path()
+            .join("root-only-http-bearer.token")
+            .to_str()
+            .context("path is not UTF-8")?
+            .to_owned(),
+    );
+    std::fs::write(&setup.config, serde_json::to_vec_pretty(&cfg)?)?;
+    std::fs::set_permissions(&setup.config, std::fs::Permissions::from_mode(0o600))?;
+
+    let mut client = Client::spawn(&setup.config).await?;
+    assert_eq!(
+        client.initialize("client-no-token", "2025-11-25").await?,
+        "2025-06-18"
+    );
+    assert_eq!(generation(&client.health(3).await?), Some(1));
+    drop(daemon);
+    Ok(())
+}
+
+#[tokio::test]
+async fn malformed_and_mismatched_broker_frames_return_protocol_error_32082() -> Result<()> {
+    let setup = test_config()?;
+    let _daemon = Daemon::spawn(&setup.config, &setup.socket).await?;
+
+    for payload in [
+        "not valid json\n",
+        "{\"version\":99,\"bootstrap\":{},\"request\":{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}}\n",
+    ] {
+        let mut stream = UnixStream::connect(&setup.socket).await?;
+        stream.write_all(payload.as_bytes()).await?;
+        stream.flush().await?;
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        let bytes = timeout(Duration::from_secs(3), reader.read_line(&mut line)).await??;
+        assert!(bytes > 0, "broker must reply with -32082 before closing");
+        let resp: Value = serde_json::from_str(line.trim_end_matches(['\r', '\n']))?;
+        assert_eq!(
+            resp.pointer("/messages/0/error/code")
+                .and_then(Value::as_i64),
+            Some(-32_082),
+            "expected -32082 protocol error for {payload:?}, got {resp}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn broker_paginated_tools_list_bypasses_cache_and_replays_page_two_read_only_tool()
+-> Result<()> {
+    let setup = test_config()?;
+    set_static_env(&setup.config, "FIXTURE_PAGINATED_TOOLS", "1")?;
+    set_static_env(&setup.config, "FIXTURE_CRASH_ON_FIRST_STATUS", "1")?;
+    let mut cfg: Value = serde_json::from_slice(&std::fs::read(&setup.config)?)?;
+    cfg["policy"] = json!({"deny_non_read_only_tools": true});
+    std::fs::write(&setup.config, serde_json::to_vec_pretty(&cfg)?)?;
+    std::fs::set_permissions(&setup.config, std::fs::Permissions::from_mode(0o600))?;
+
+    let _daemon = Daemon::spawn(&setup.config, &setup.socket).await?;
+    let mut client = Client::spawn(&setup.config).await?;
+    client.initialize("paginated-client", "2025-11-25").await?;
+
+    // Page 2 request with explicit cursor MUST NOT hit the cached page-1 response.
+    let page2 = client
+        .request(json!({"jsonrpc":"2.0","id":3,"method":"tools/list","params":{"cursor":"page-2"}}))
+        .await?;
+    let names: Vec<&str> = page2
+        .pointer("/result/tools")
+        .and_then(Value::as_array)
+        .context("page 2 missing tools")?
+        .iter()
+        .filter_map(|t| t.get("name").and_then(Value::as_str))
+        .collect();
+    assert!(
+        names.contains(&"status") && names.contains(&"mutate"),
+        "paginated cursor request must return page 2, got {page2}"
+    );
+
+    // Calling page-2 read-only tool `status` crashes gen 1 and must safely replay on gen 2!
+    let status = client
+        .request(json!({
+            "jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"status","arguments":{}}
+        }))
+        .await?;
+    assert_eq!(
+        generation(&status),
+        Some(2),
+        "page-2 read-only tool must replay onto gen 2 in broker mode: {status}"
+    );
     Ok(())
 }
 

@@ -1,3 +1,5 @@
+mod common;
+
 use std::collections::HashSet;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -82,7 +84,7 @@ fn test_config() -> Result<TestConfig> {
     let value = json!({
         "version": 1,
         "backend": {
-            "executable": env!("CARGO_BIN_EXE_mcp-stdio-supervisor-fixture"),
+            "executable": common::fixture_bin(),
             "args": [],
             "protocol_version": "2025-06-18"
         },
@@ -744,5 +746,85 @@ async fn http_auth_token_file_rejects_non_0600_permissions() -> Result<()> {
         stderr.contains("0600"),
         "startup error must mention 0600 owner-only requirement, got: {stderr}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_127_slash_8_expect_100_continue_duplicate_content_type_and_auth_before_405()
+-> Result<()> {
+    let setup = test_config()?;
+    let token = "test-secret-bearer-token-0123456789abcdef";
+    let token_path = setup._temp.path().join("http-auth.token");
+    std::fs::write(&token_path, format!("{token}\n"))?;
+    std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600))?;
+
+    let daemon = HttpDaemon::spawn_with_token(&setup.config, Some(&token_path)).await?;
+    let port = daemon.port;
+
+    let ping_body = serde_json::to_vec(&json!({"jsonrpc":"2.0","id":77,"method":"ping"}))?;
+
+    // 1. Non-127.0.0.1 loopback Host/Origin (127.12.34.56) is accepted.
+    let mut loopback8 = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.12.34.56:{port}\r\nOrigin: http://127.12.34.56:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        ping_body.len()
+    )
+    .into_bytes();
+    loopback8.extend_from_slice(&ping_body);
+    let resp = raw_roundtrip(port, &loopback8).await?;
+    assert_eq!(
+        resp.status, 200,
+        "127.12.34.56 loopback Host/Origin must return 200"
+    );
+
+    // 2. Expect: 100-continue emits interim 100 Continue before reading body and replying 200 OK.
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
+    let head = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        ping_body.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.flush().await?;
+    let mut interim = [0u8; 25];
+    timeout(Duration::from_secs(3), stream.read_exact(&mut interim)).await??;
+    assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+    stream.write_all(&ping_body).await?;
+    stream.flush().await?;
+    let mut rest = Vec::new();
+    timeout(Duration::from_secs(3), stream.read_to_end(&mut rest)).await??;
+    let final_resp = parse_response(&rest)?;
+    assert_eq!(final_resp.status, 200);
+    assert_eq!(final_resp.json()?.get("id"), Some(&json!(77)));
+
+    // 3. Unknown Expect returns 417 Expectation Failed.
+    let bad_expect = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nExpect: unknown-token\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        ping_body.len()
+    );
+    assert_eq!(
+        raw_roundtrip(port, bad_expect.as_bytes()).await?.status,
+        417
+    );
+
+    // 4. Duplicate Content-Type returns 400 Bad Request.
+    let dup_ct = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        ping_body.len()
+    );
+    assert_eq!(raw_roundtrip(port, dup_ct.as_bytes()).await?.status, 400);
+
+    // 5. Unknown method (PUT) still enforces Host (403) and Bearer auth (401) BEFORE 405!
+    let evil_put =
+        format!("PUT /mcp HTTP/1.1\r\nHost: evil.example:{port}\r\nConnection: close\r\n\r\n");
+    assert_eq!(raw_roundtrip(port, evil_put.as_bytes()).await?.status, 403);
+    let unauth_put =
+        format!("PUT /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    assert_eq!(
+        raw_roundtrip(port, unauth_put.as_bytes()).await?.status,
+        401
+    );
+    let auth_put = format!(
+        "PUT /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    );
+    assert_eq!(raw_roundtrip(port, auth_put.as_bytes()).await?.status, 405);
     Ok(())
 }

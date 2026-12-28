@@ -25,7 +25,7 @@ use clap::Parser;
 use serde_json::json;
 
 use crate::broker::{run_broker_client, run_broker_daemon};
-use crate::config::{LeaseSet, load_config, resolve_environment};
+use crate::config::{LeaseSet, load_config, load_http_auth_token, resolve_environment};
 use crate::http::validate_http_bind_addr;
 use crate::runtime::run_direct_stdio;
 
@@ -73,6 +73,13 @@ pub async fn run_with_args(args: Args) -> Result<()> {
     }
     let config = load_config(&args.config)?;
     if args.check {
+        if let Some(token_file) = config
+            .broker
+            .as_ref()
+            .and_then(|broker| broker.http_auth_token_file.as_ref())
+        {
+            let _ = load_http_auth_token(token_file)?;
+        }
         let _environment = resolve_environment(&config.environment).await?;
         println!(
             "{}",

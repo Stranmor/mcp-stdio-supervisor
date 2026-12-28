@@ -1,0 +1,26 @@
+name: Bug report
+description: Report a crash, replay-safety issue, transport hang, or HTTP/broker bug
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the unexpected behavior and which mode was active (direct stdio, --daemon, --client, or --http).
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction
+      description: Sanitized supervisor config (remove secrets!) and steps to reproduce.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version & environment
+      placeholder: "e.g. mcp-stdio-supervisor 0.1.1, Linux x86_64, Rust 1.88+"
+    validations:
+      required: true

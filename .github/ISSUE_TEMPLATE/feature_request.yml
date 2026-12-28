@@ -1,0 +1,19 @@
+name: Feature request
+description: Propose a supervisor, broker, HTTP facade, or observability enhancement
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What operational failure mode or MCP workflow does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the expected behavior and any security or replay-safety implications.
+    validations:
+      required: true

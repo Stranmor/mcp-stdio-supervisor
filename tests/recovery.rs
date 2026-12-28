@@ -1,3 +1,5 @@
+mod common;
+
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -66,7 +68,7 @@ async fn backend_crashes_never_close_the_client_transport() -> Result<()> {
     let config = json!({
         "version": 1,
         "backend": {
-            "executable": env!("CARGO_BIN_EXE_mcp-stdio-supervisor-fixture"),
+            "executable": common::fixture_bin(),
             "args": []
         },
         "environment": {
@@ -162,7 +164,7 @@ async fn read_only_cutover_blocks_unadvertised_mutations_without_closing_transpo
     let config = json!({
         "version": 1,
         "backend": {
-            "executable": env!("CARGO_BIN_EXE_mcp-stdio-supervisor-fixture"),
+            "executable": common::fixture_bin(),
             "args": []
         },
         "environment": {
@@ -215,7 +217,7 @@ async fn backend_crash_invalidates_stale_read_only_catalog_on_gen2_restart() -> 
     let config = json!({
         "version": 1,
         "backend": {
-            "executable": env!("CARGO_BIN_EXE_mcp-stdio-supervisor-fixture"),
+            "executable": common::fixture_bin(),
             "args": []
         },
         "environment": {
@@ -276,7 +278,7 @@ async fn direct_stdio_sigterm_bounds_shutdown_during_in_flight_stalled_request()
     let config = json!({
         "version": 1,
         "backend": {
-            "executable": env!("CARGO_BIN_EXE_mcp-stdio-supervisor-fixture"),
+            "executable": common::fixture_bin(),
             "args": []
         },
         "environment": {
@@ -340,6 +342,207 @@ async fn direct_stdio_sigterm_bounds_shutdown_during_in_flight_stalled_request()
     assert!(
         term_start.elapsed() < Duration::from_secs(4),
         "SIGTERM must preempt in-flight 60s backend call immediately"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn backend_stop_sends_sigterm_before_sigkill_and_escalates_when_ignored() -> Result<()> {
+    // 1. Graceful SIGTERM path: backend ignores stdin EOF, traps SIGTERM, writes marker, and exits 0.
+    let temp = tempfile::tempdir()?;
+    let config_path = temp.path().join("supervisor-term.json");
+    let generation_file = temp.path().join("generation-term");
+    let term_marker = temp.path().join("term-marker");
+    let config = json!({
+        "version": 1,
+        "backend": {
+            "executable": common::fixture_bin(),
+            "args": []
+        },
+        "environment": {
+            "clear": true,
+            "static": {
+                "FIXTURE_GENERATION_FILE": generation_file,
+                "FIXTURE_IGNORE_STDIN_EOF": "1",
+                "FIXTURE_TERM_MARKER_FILE": term_marker
+            }
+        }
+    });
+    std::fs::write(&config_path, serde_json::to_vec_pretty(&config)?)?;
+    std::fs::set_permissions(
+        &config_path,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )?;
+
+    let mut client = Client::spawn(&config_path).await?;
+    client
+        .request(json!({
+            "jsonrpc":"2.0","id":1,"method":"initialize",
+            "params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}
+        }))
+        .await?;
+    // Close client stdin so direct stdio supervisor stops the backend cleanly.
+    drop(client.stdin);
+    let status = timeout(Duration::from_secs(4), client.child.wait())
+        .await
+        .context("supervisor did not exit after client EOF")??;
+    assert!(status.success(), "supervisor should exit cleanly: {status}");
+    assert_eq!(
+        std::fs::read_to_string(&term_marker)?.trim(),
+        "sigterm",
+        "BackendProcess::stop must deliver SIGTERM before escalating to SIGKILL"
+    );
+
+    // 2. SIGKILL escalation path: backend ignores both EOF and SIGTERM; supervisor must escalate and reap it.
+    let config_kill = temp.path().join("supervisor-kill.json");
+    let generation_kill = temp.path().join("generation-kill");
+    let pid_file = temp.path().join("ignored-sigterm.pid");
+    let config = json!({
+        "version": 1,
+        "backend": {
+            "executable": common::fixture_bin(),
+            "args": []
+        },
+        "environment": {
+            "clear": true,
+            "static": {
+                "FIXTURE_GENERATION_FILE": generation_kill,
+                "FIXTURE_IGNORE_STDIN_EOF": "1",
+                "FIXTURE_IGNORE_SIGTERM": "1",
+                "FIXTURE_PID_FILE": pid_file
+            }
+        }
+    });
+    std::fs::write(&config_kill, serde_json::to_vec_pretty(&config)?)?;
+    std::fs::set_permissions(
+        &config_kill,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )?;
+
+    let mut client = Client::spawn(&config_kill).await?;
+    client
+        .request(json!({
+            "jsonrpc":"2.0","id":1,"method":"initialize",
+            "params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}
+        }))
+        .await?;
+    let backend_pid: i32 = std::fs::read_to_string(&pid_file)?.trim().parse()?;
+    drop(client.stdin);
+    let status = timeout(Duration::from_secs(5), client.child.wait())
+        .await
+        .context("supervisor did not escalate to SIGKILL on SIGTERM-ignoring backend")??;
+    assert!(
+        status.success(),
+        "supervisor should exit cleanly after SIGKILL: {status}"
+    );
+    let alive = std::process::Command::new("kill")
+        .arg("-0")
+        .arg(backend_pid.to_string())
+        .stderr(Stdio::null())
+        .status()?
+        .success();
+    assert!(
+        !alive,
+        "SIGTERM-ignoring backend must be terminated via SIGKILL"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn direct_stdio_learns_paginated_tools_and_enforces_cold_read_only_deadline() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let config_path = temp.path().join("supervisor-paginated.json");
+    let generation_file = temp.path().join("generation");
+    let config = json!({
+        "version": 1,
+        "backend": {
+            "executable": common::fixture_bin(),
+            "args": []
+        },
+        "environment": {
+            "clear": true,
+            "static": {
+                "FIXTURE_GENERATION_FILE": generation_file,
+                "FIXTURE_PAGINATED_TOOLS": "1",
+                "FIXTURE_CRASH_ON_FIRST_STATUS": "1",
+                "FIXTURE_HEALTH_DELAY_MS": "60000",
+                "FIXTURE_HEALTH_DELAY_GENERATION": "2"
+            }
+        },
+        "policy": {"deny_non_read_only_tools": true}
+    });
+    std::fs::write(&config_path, serde_json::to_vec_pretty(&config)?)?;
+    std::fs::set_permissions(
+        &config_path,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )?;
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mcp-stdio-supervisor"))
+        .arg("--config")
+        .arg(&config_path)
+        .env("MCP_SUPERVISOR_REQUEST_DEADLINE_SECS", "15")
+        .env("MCP_SUPERVISOR_READ_ONLY_DEADLINE_SECS", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let stdin = child.stdin.take().context("supervisor stdin")?;
+    let stdout = child.stdout.take().context("supervisor stdout")?;
+    let mut client = Client {
+        child,
+        stdin,
+        stdout: BufReader::new(stdout),
+    };
+
+    client
+        .request(json!({
+            "jsonrpc":"2.0","id":1,"method":"initialize",
+            "params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}
+        }))
+        .await?;
+    client
+        .notify(json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}}))
+        .await?;
+
+    // Cold tools/call on page-2 read-only tool `status` WITHOUT prior client tools/list:
+    // supervisor must walk all nextCursor pages, classify `status` as read-only, pass policy,
+    // survive gen-1 crash, and replay cleanly onto gen 2!
+    let status_res = client
+        .request(json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"status","arguments":{}}
+        }))
+        .await?;
+    assert_eq!(
+        status_res
+            .pointer("/result/structuredContent/generation")
+            .and_then(Value::as_u64),
+        Some(2),
+        "page-2 read-only tool must be learned and replayed safely: {status_res}"
+    );
+
+    // Now call stalled `health` on gen 2: must use the 1s read-only deadline (not 15s) and omit "outcome is unknown".
+    let started = tokio::time::Instant::now();
+    let timed_out = client
+        .request(json!({
+            "jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"health","arguments":{}}
+        }))
+        .await?;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "direct stdio read-only call must use 1s read-only deadline"
+    );
+    assert_eq!(
+        timed_out.pointer("/error/code").and_then(Value::as_i64),
+        Some(-32_080)
+    );
+    let msg = timed_out
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(
+        msg.contains("did not answer within 1s") && !msg.contains("outcome is unknown"),
+        "unexpected read-only timeout message: {msg}"
     );
     Ok(())
 }

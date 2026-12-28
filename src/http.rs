@@ -2,7 +2,7 @@
 
 use std::error::Error;
 use std::fmt::{Display, Formatter};
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,6 +10,7 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::TcpStream;
+use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use zeroize::Zeroizing;
 
@@ -76,6 +77,8 @@ pub enum HttpStatus {
     RequestTimeout,
     LengthRequired,
     PayloadTooLarge,
+    ExpectationFailed,
+    ServiceUnavailable,
     HttpVersionNotSupported,
 }
 
@@ -93,6 +96,8 @@ impl HttpStatus {
             Self::RequestTimeout => 408,
             Self::LengthRequired => 411,
             Self::PayloadTooLarge => 413,
+            Self::ExpectationFailed => 417,
+            Self::ServiceUnavailable => 503,
             Self::HttpVersionNotSupported => 505,
         }
     }
@@ -110,6 +115,8 @@ impl HttpStatus {
             Self::RequestTimeout => "Request Timeout",
             Self::LengthRequired => "Length Required",
             Self::PayloadTooLarge => "Payload Too Large",
+            Self::ExpectationFailed => "Expectation Failed",
+            Self::ServiceUnavailable => "Service Unavailable",
             Self::HttpVersionNotSupported => "HTTP Version Not Supported",
         }
     }
@@ -120,6 +127,7 @@ pub(crate) enum HttpMethod {
     Post,
     Get,
     Delete,
+    Other,
 }
 
 pub(crate) struct HttpRequestHead {
@@ -131,6 +139,7 @@ pub(crate) struct HttpRequestHead {
     pub content_length: Option<usize>,
     pub chunked: bool,
     pub content_type: Option<String>,
+    pub expect: Option<String>,
 }
 
 fn parse_loopback_host_port(raw: &str) -> Option<(&str, Option<u16>)> {
@@ -174,7 +183,11 @@ fn parse_loopback_host_port(raw: &str) -> Option<(&str, Option<u16>)> {
         }
         None => (raw, None),
     };
-    if host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") {
+    if host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<Ipv4Addr>()
+            .is_ok_and(|addr| addr.is_loopback())
+    {
         Some((host, port))
     } else {
         None
@@ -182,7 +195,7 @@ fn parse_loopback_host_port(raw: &str) -> Option<(&str, Option<u16>)> {
 }
 
 /// Rejects DNS-rebinding attacks by requiring an HTTP/1.1 `Host` header whose
-/// host is strictly loopback (`127.0.0.1`, `localhost`, or `[::1]`) and whose
+/// host is strictly loopback (`127.0.0.0/8`, `localhost`, or `[::1]`) and whose
 /// optional port matches the actual bound listener port.
 pub fn validate_http_host(
     host: Option<&str>,
@@ -203,7 +216,7 @@ pub fn validate_http_host(
 }
 
 /// Rejects cross-origin browser requests (`Origin` header present and not a
-/// strict loopback `http://127.0.0.1[:bound_port]`, `http://localhost[:bound_port]`,
+/// strict loopback `http://127.x.y.z[:bound_port]`, `http://localhost[:bound_port]`,
 /// or `http://[::1][:bound_port]` origin; `Origin: null` and mismatched ports,
 /// including implicit default port 80 on non-80 listeners, are rejected).
 pub fn validate_http_origin(
@@ -240,12 +253,17 @@ pub fn validate_http_origin(
 /// attacker-supplied `candidate` length or content.
 pub fn constant_time_eq(candidate: &[u8], expected: &[u8]) -> bool {
     let mut diff = candidate.len() ^ expected.len();
+    let candidate_len = candidate.len();
+    let last_idx = candidate_len.saturating_sub(1);
     for (idx, &eb) in expected.iter().enumerate() {
-        let cb = if idx < candidate.len() {
-            candidate[idx]
-        } else {
+        let in_bounds = usize::from(idx < candidate_len);
+        let mask = 0u8.wrapping_sub(in_bounds as u8);
+        let raw = if candidate_len == 0 {
             0
+        } else {
+            candidate[idx.min(last_idx)]
         };
+        let cb = raw & mask;
         diff |= usize::from(cb ^ eb);
     }
     std::hint::black_box(diff) == 0
@@ -281,6 +299,7 @@ pub(crate) async fn handle_http_connection(
     bound_port: u16,
     runtime: Arc<BrokerRuntime>,
     http_auth_token: Option<Arc<Zeroizing<String>>>,
+    payload_budget: Arc<Semaphore>,
 ) -> Result<()> {
     anyhow::ensure!(peer.ip().is_loopback(), "HTTP client is not loopback");
     let (read_half, write_half) = stream.into_split();
@@ -292,6 +311,7 @@ pub(crate) async fn handle_http_connection(
         bound_port,
         runtime,
         http_auth_token,
+        payload_budget,
     )
     .await;
     // RFC 9112 §9.6 half-close + bounded lingering drain so unread request bytes
@@ -318,6 +338,7 @@ async fn handle_http_connection_inner<R, W>(
     bound_port: u16,
     runtime: Arc<BrokerRuntime>,
     http_auth_token: Option<Arc<Zeroizing<String>>>,
+    payload_budget: Arc<Semaphore>,
 ) -> Result<()>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -354,7 +375,7 @@ where
         return Ok(());
     }
     match head.method {
-        HttpMethod::Get => {
+        HttpMethod::Get | HttpMethod::Other => {
             write_http_response(writer, HttpStatus::MethodNotAllowed, None).await?;
             return Ok(());
         }
@@ -388,6 +409,26 @@ where
     {
         write_http_response(writer, HttpStatus::BadRequest, None).await?;
         return Ok(());
+    }
+    let send_continue = match head.expect.as_deref() {
+        None => false,
+        Some(value) if value.eq_ignore_ascii_case("100-continue") => true,
+        Some(_) => {
+            write_http_response(writer, HttpStatus::ExpectationFailed, None).await?;
+            return Ok(());
+        }
+    };
+    let budget_units = u32::try_from(content_length.max(1)).unwrap_or(u32::MAX);
+    let Ok(_budget_permit) = payload_budget.try_acquire_many(budget_units) else {
+        write_http_response(writer, HttpStatus::ServiceUnavailable, None).await?;
+        return Ok(());
+    };
+    if send_continue {
+        writer
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .await
+            .context("write HTTP 100 Continue")?;
+        writer.flush().await.context("flush HTTP 100 Continue")?;
     }
     let mut body = Vec::with_capacity(content_length.min(64 * 1024));
     let read_res = timeout(
@@ -431,7 +472,6 @@ where
     let response = messages
         .iter()
         .find(|message| message.get("id") == Some(&parsed.id))
-        .or(messages.first())
         .cloned()
         .unwrap_or_else(|| {
             json_rpc_error_value(
@@ -475,27 +515,32 @@ where
     if parts.next().is_some() {
         return Err(HttpStatus::BadRequest);
     }
-    if method.is_empty() || target.is_empty() || version.is_empty() {
+    if method.is_empty()
+        || target.is_empty()
+        || version.is_empty()
+        || !method.bytes().all(is_http_token_byte)
+    {
         return Err(HttpStatus::BadRequest);
     }
     if !target.starts_with('/') {
         return Err(HttpStatus::BadRequest);
     }
+    if version != "HTTP/1.1" {
+        return Err(HttpStatus::HttpVersionNotSupported);
+    }
     let method = match method {
         "POST" => HttpMethod::Post,
         "GET" => HttpMethod::Get,
         "DELETE" => HttpMethod::Delete,
-        _ => return Err(HttpStatus::MethodNotAllowed),
+        _ => HttpMethod::Other,
     };
-    if version != "HTTP/1.1" {
-        return Err(HttpStatus::HttpVersionNotSupported);
-    }
     let mut host = None;
     let mut origin = None;
     let mut authorization = None;
     let mut content_length = None;
     let mut chunked = false;
     let mut content_type = None;
+    let mut expect = None;
     for line in lines {
         if line.is_empty() {
             continue;
@@ -547,7 +592,16 @@ where
                 }
             }
             "content-type" => {
+                if content_type.is_some() {
+                    return Err(HttpStatus::BadRequest);
+                }
                 content_type = Some(value);
+            }
+            "expect" => {
+                if expect.is_some() {
+                    return Err(HttpStatus::BadRequest);
+                }
+                expect = Some(value);
             }
             _ => {}
         }
@@ -561,6 +615,7 @@ where
         content_length,
         chunked,
         content_type,
+        expect,
     })
 }
 
@@ -607,6 +662,9 @@ where
     if status == HttpStatus::Unauthorized {
         head.push_str("www-authenticate: Bearer realm=\"mcp-stdio-supervisor\"\r\n");
     }
+    if status == HttpStatus::ServiceUnavailable {
+        head.push_str("retry-after: 1\r\n");
+    }
     head.push_str("\r\n");
     writer
         .write_all(head.as_bytes())
@@ -649,6 +707,8 @@ mod tests {
         for ok_host in [
             "127.0.0.1",
             "127.0.0.1:9723",
+            "127.12.34.56",
+            "127.12.34.56:9723",
             "localhost",
             "LOCALHOST:9723",
             "[::1]",
@@ -689,6 +749,7 @@ mod tests {
         assert_eq!(validate_http_origin(None, 9723), Ok(()));
         for ok_origin in [
             "http://127.0.0.1:9723",
+            "http://127.12.34.56:9723",
             "http://localhost:9723",
             "http://LOCALHOST:9723",
             "http://[::1]:9723",
@@ -795,12 +856,17 @@ mod tests {
             fn pbt_loopback_host_accepts_only_matching_or_omitted_port(
                 bound_port in 1u16..=65535u16,
                 other_port in 1u16..=65535u16,
-                host_kind in 0u8..3u8,
+                host_kind in 0u8..4u8,
+                b2 in 0u8..=255u8,
+                b3 in 0u8..=255u8,
+                b4 in 0u8..=255u8,
             ) {
+                let custom_loopback = format!("127.{b2}.{b3}.{b4}");
                 let host = match host_kind {
                     0 => "127.0.0.1",
                     1 => "localhost",
-                    _ => "[::1]",
+                    2 => "[::1]",
+                    _ => custom_loopback.as_str(),
                 };
                 prop_assert_eq!(validate_http_host(Some(host), bound_port), Ok(()));
                 let exact = format!("{host}:{bound_port}");

@@ -1,5 +1,8 @@
 //! Child-process stdio management and `/proc/<pid>` identity verification for detached daemons.
 
+use std::fs::OpenOptions;
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -10,12 +13,18 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::timeout;
 
-use crate::config::{SupervisorConfig, resolve_environment};
+use crate::config::{SupervisorConfig, current_euid, resolve_environment};
 use crate::protocol::{
     MAX_BROKER_FRAME_BYTES, RequestPolicy, read_bounded_line, validate_backend_response,
 };
 
-/// Grace period for a killed child process to exit before abandoning `wait()`.
+/// Grace period after closing stdin and sending `SIGTERM` before escalating to `SIGKILL`.
+pub const BACKEND_GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// Grace period to reap the child after escalating to `SIGKILL`.
+pub const BACKEND_KILL_WAIT_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Total grace period for stopping a child or detached backend process.
 pub const BACKEND_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Grace for in-flight work after `SIGTERM`/`SIGINT` before the daemon abandons
@@ -126,11 +135,30 @@ impl BackendProcess {
         }
     }
 
-    pub(crate) async fn stop(mut self) {
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.start_kill();
+    pub(crate) async fn stop(self) {
+        let Self {
+            mut child,
+            stdin,
+            stdout: _,
+        } = self;
+        // Close stdin first so well-behaved MCP servers can flush state and exit on EOF.
+        drop(stdin);
+        if child.try_wait().ok().flatten().is_some() {
+            return;
         }
-        let _ = timeout(BACKEND_SHUTDOWN_TIMEOUT, self.child.wait()).await;
+        if let Some(pid) = child.id() {
+            let _ = send_signal_to_pid(pid, libc::SIGTERM);
+        }
+        if timeout(BACKEND_GRACEFUL_SHUTDOWN_TIMEOUT, child.wait())
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        if child.try_wait().ok().flatten().is_none() {
+            let _ = child.start_kill();
+            let _ = timeout(BACKEND_KILL_WAIT_TIMEOUT, child.wait()).await;
+        }
     }
 }
 
@@ -171,31 +199,32 @@ pub(crate) fn is_generic_wrapper_or_interpreter(name: &str) -> bool {
             && name.len() > 4)
 }
 
-pub(crate) async fn send_signal_to_pid(pid: u32, signal: &str) -> bool {
-    let kill_bin = if Path::new("/bin/kill").is_file() {
-        "/bin/kill"
-    } else if Path::new("/usr/bin/kill").is_file() {
-        "/usr/bin/kill"
-    } else {
-        "kill"
+pub(crate) fn send_signal_to_pid(pid: u32, signal: libc::c_int) -> bool {
+    if pid <= 1 || pid == std::process::id() {
+        return false;
+    }
+    let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+        return false;
     };
-    Command::new(kill_bin)
-        .arg(signal)
-        .arg(pid.to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await
-        .is_ok_and(|status| status.success())
+    // SAFETY: `raw_pid > 1` is validated above so `libc::kill` targets only that single PID.
+    unsafe { libc::kill(raw_pid, signal) == 0 }
 }
 
 pub(crate) fn read_bounded_pid_file(path: &Path) -> Option<u32> {
-    let metadata = std::fs::symlink_metadata(path).ok()?;
-    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() || metadata.len() > 64 {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.file_type().is_file() || metadata.uid() != current_euid() || metadata.len() > 64 {
         return None;
     }
-    let raw = std::fs::read_to_string(path).ok()?;
+    let mut raw = String::new();
+    file.take(65).read_to_string(&mut raw).ok()?;
+    if raw.len() > 64 {
+        return None;
+    }
     raw.lines()
         .map(str::trim)
         .find(|line| !line.is_empty())

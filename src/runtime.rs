@@ -1,5 +1,6 @@
 //! Single-backend supervisor runtime, transparent crash recovery, and direct stdio loop.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -16,8 +17,8 @@ use crate::process::{
     read_bounded_pid_file, send_signal_to_pid,
 };
 use crate::protocol::{
-    ClientBootstrap, MAX_BROKER_FRAME_BYTES, ParsedRequest, ProtocolState, RequestPolicy,
-    SUPERVISOR_BACKEND_ERROR, SUPERVISOR_POLICY_ERROR, classify_request,
+    ClientBootstrap, MAX_BROKER_FRAME_BYTES, MAX_TOOLS_LIST_PAGES, ParsedRequest, ProtocolState,
+    RequestPolicy, SUPERVISOR_BACKEND_ERROR, SUPERVISOR_POLICY_ERROR, classify_request,
     initialize_protocol_version, initialize_request_for_response,
     initialize_request_with_protocol_version, json_rpc_error_value, negotiated_protocol_version,
     parse_request, read_bounded_line, read_only_tools, request_with_id, response_with_id,
@@ -284,6 +285,105 @@ impl Runtime {
         Ok(())
     }
 
+    /// Ensures the supervised backend is running and its paginated `tools/list`
+    /// read-only catalog is freshly populated (used on cold start or after
+    /// `notifications/tools/list_changed` before computing `tools/call` deadlines).
+    pub(crate) async fn ensure_catalog_ready(&mut self) -> Result<()> {
+        if self.backend.is_none() {
+            return self.start_backend(true, None).await;
+        }
+        if self.state.tools_list_response.is_some() {
+            return Ok(());
+        }
+        let mut process = self
+            .backend
+            .take()
+            .context("supervised backend was not started")?;
+        let res = self.fetch_paginated_tool_catalog(&mut process).await;
+        if res.is_ok() {
+            self.backend = Some(process);
+        } else {
+            process.stop().await;
+            self.state.read_only_tools.clear();
+            self.state.tools_list_response = None;
+        }
+        res
+    }
+
+    async fn fetch_paginated_tool_catalog(&mut self, process: &mut BackendProcess) -> Result<()> {
+        self.state.read_only_tools.clear();
+        self.state.tools_list_response = None;
+
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors = HashSet::new();
+        let mut merged_read_only = HashSet::new();
+        let mut first_page: Option<Value> = None;
+
+        for _page in 0..MAX_TOOLS_LIST_PAGES {
+            let tools_id = self.allocate_backend_id();
+            let params = match &cursor {
+                Some(c) => json!({ "cursor": c }),
+                None => json!({}),
+            };
+            let tools_request = json!({
+                "jsonrpc": "2.0",
+                "id": tools_id,
+                "method": "tools/list",
+                "params": params
+            });
+            match process
+                .exchange(&tools_request, RequestPolicy::READ_ONLY, &tools_id)
+                .await
+            {
+                Ok(tools_exchange)
+                    if tools_exchange
+                        .response
+                        .as_ref()
+                        .is_some_and(|resp| resp.get("error").is_none()) =>
+                {
+                    let tools_response = tools_exchange.response.expect("checked above");
+                    merged_read_only.extend(read_only_tools(&tools_response));
+                    let next_cursor = tools_response
+                        .pointer("/result/nextCursor")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    if first_page.is_none() {
+                        first_page = Some(tools_response);
+                    }
+                    match next_cursor {
+                        Some(next) if seen_cursors.insert(next.clone()) => {
+                            cursor = Some(next);
+                        }
+                        _ => break,
+                    }
+                }
+                Ok(_) => {
+                    // Backend returned an error response or no result for tools/list;
+                    // clear cached read-only permissions fail-closed.
+                    self.state.read_only_tools.clear();
+                    self.state.tools_list_response = None;
+                    return Ok(());
+                }
+                Err(error) => {
+                    // Transport/pipe error during bootstrap means the backend process is unhealthy;
+                    // clear stale permissions fail-closed and fail bootstrap so the broken child is stopped.
+                    self.state.read_only_tools.clear();
+                    self.state.tools_list_response = None;
+                    return Err(error).context("refresh tools/list during backend bootstrap");
+                }
+            }
+        }
+
+        self.state.read_only_tools = merged_read_only;
+        self.state.tools_list_response = first_page;
+        info!(
+            count = self.state.read_only_tools.len(),
+            "refreshed replay-safe MCP tool catalog during backend bootstrap"
+        );
+        Ok(())
+    }
+
     async fn replay_bootstrap(
         &mut self,
         process: &mut BackendProcess,
@@ -350,46 +450,7 @@ impl Runtime {
         if self.state.initialized_notification.is_none() {
             self.state.initialized_notification = Some(initialized);
         }
-        let tools_id = self.allocate_backend_id();
-        let tools_request = json!({
-            "jsonrpc": "2.0",
-            "id": tools_id,
-            "method": "tools/list",
-            "params": {}
-        });
-        match process
-            .exchange(&tools_request, RequestPolicy::READ_ONLY, &tools_id)
-            .await
-        {
-            Ok(tools_exchange)
-                if tools_exchange
-                    .response
-                    .as_ref()
-                    .is_some_and(|resp| resp.get("error").is_none()) =>
-            {
-                let tools_response = tools_exchange.response.expect("checked above");
-                self.state.read_only_tools = read_only_tools(&tools_response);
-                self.state.tools_list_response = Some(tools_response);
-                info!(
-                    count = self.state.read_only_tools.len(),
-                    "refreshed replay-safe MCP tool catalog during backend bootstrap"
-                );
-            }
-            Ok(_) => {
-                // Backend returned an error response or no result for tools/list;
-                // clear cached read-only permissions fail-closed.
-                self.state.read_only_tools.clear();
-                self.state.tools_list_response = None;
-            }
-            Err(error) => {
-                // Transport/pipe error during bootstrap means the backend process is unhealthy;
-                // clear stale permissions fail-closed and fail bootstrap so the broken child is stopped.
-                self.state.read_only_tools.clear();
-                self.state.tools_list_response = None;
-                return Err(error).context("refresh tools/list during backend bootstrap");
-            }
-        }
-        Ok(())
+        self.fetch_paginated_tool_catalog(process).await
     }
 
     fn canonical_initialize_request(&self, request: &Value) -> Result<Value> {
@@ -505,7 +566,7 @@ impl Runtime {
             pid_file = %pid_file.display(),
             "recycling wedged detached backend daemon after request deadline timeout"
         );
-        let term_ok = send_signal_to_pid(pid, "-TERM").await;
+        let term_ok = send_signal_to_pid(pid, libc::SIGTERM);
         if !term_ok {
             warn!(
                 detached_daemon_pid = pid,
@@ -541,7 +602,7 @@ impl Runtime {
                 pid_file = %pid_file.display(),
                 "detached backend daemon survived SIGTERM; escalating to SIGKILL"
             );
-            let kill_ok = send_signal_to_pid(pid, "-KILL").await;
+            let kill_ok = send_signal_to_pid(pid, libc::SIGKILL);
             if !kill_ok {
                 warn!(
                     detached_daemon_pid = pid,
@@ -623,9 +684,88 @@ pub async fn run_direct_stdio(config: SupervisorConfig) -> Result<()> {
         };
         let request_id = request.get("id").cloned().unwrap_or(Value::Null);
         let parsed = parse_request(&request).ok();
-        let mutating = parsed
-            .as_ref()
-            .is_none_or(|p| !classify_request(p, &runtime.state).replay_safe);
+        // On cold start or after `notifications/tools/list_changed`, refresh the
+        // tool catalog before classifying `tools/call` so read-only tools receive
+        // the fast read-only deadline instead of falling back to 240s mutating mode.
+        if parsed.as_ref().is_some_and(|p| p.method == "tools/call")
+            && (runtime.backend.is_none() || runtime.state.tools_list_response.is_none())
+        {
+            let ro_deadline = Duration::from_secs(read_only_request_deadline_secs());
+            let prep = tokio::select! {
+                _ = terminate.recv() => {
+                    info!("SIGTERM received during cold catalog refresh in direct stdio mode; stopping backend");
+                    let _ = timeout(SHUTDOWN_DEADLINE, runtime.stop()).await;
+                    return Ok(());
+                }
+                _ = interrupt.recv() => {
+                    info!("SIGINT received during cold catalog refresh in direct stdio mode; stopping backend");
+                    let _ = timeout(SHUTDOWN_DEADLINE, runtime.stop()).await;
+                    return Ok(());
+                }
+                res = timeout(ro_deadline, runtime.ensure_catalog_ready()) => res,
+            };
+            match prep {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    warn!(error = %error, "direct stdio cold catalog refresh failed");
+                    if !request_id.is_null() {
+                        write_json_line(
+                            &mut stdout,
+                            &json_rpc_error_value(
+                                &request_id,
+                                SUPERVISOR_BACKEND_ERROR,
+                                "The MCP backend failed to refresh its tool catalog before executing the request. The client transport remains active; retry the request.",
+                            ),
+                        )
+                        .await?;
+                    }
+                    continue;
+                }
+                Err(_) => {
+                    warn!(
+                        deadline_seconds = ro_deadline.as_secs(),
+                        "direct stdio cold catalog refresh exceeded read-only deadline; recycling backend"
+                    );
+                    runtime.stop().await;
+                    runtime.state.read_only_tools.clear();
+                    runtime.state.tools_list_response = None;
+                    let recycled_detached = tokio::select! {
+                        _ = terminate.recv() => {
+                            info!("SIGTERM received during detached daemon recycle in direct stdio mode; exiting");
+                            return Ok(());
+                        }
+                        _ = interrupt.recv() => {
+                            info!("SIGINT received during detached daemon recycle in direct stdio mode; exiting");
+                            return Ok(());
+                        }
+                        recycled = runtime.recycle_detached_daemon() => recycled,
+                    };
+                    if !request_id.is_null() {
+                        let suffix = if recycled_detached {
+                            "and the detached backend daemon were restarted"
+                        } else {
+                            "was restarted"
+                        };
+                        write_json_line(
+                            &mut stdout,
+                            &json_rpc_error_value(
+                                &request_id,
+                                SUPERVISOR_BACKEND_ERROR,
+                                format!(
+                                    "supervised MCP backend did not answer catalog refresh within {}s; the request was not sent and the backend {suffix}",
+                                    ro_deadline.as_secs()
+                                ),
+                            ),
+                        )
+                        .await?;
+                    }
+                    continue;
+                }
+            }
+        }
+        let policy_before = parsed.as_ref().map(|p| classify_request(p, &runtime.state));
+        let expects_response = policy_before.is_none_or(|p| p.expects_response);
+        let mutating = policy_before.is_none_or(|p| !p.replay_safe);
         let deadline = Duration::from_secs(if mutating {
             request_deadline_secs()
         } else {
@@ -655,28 +795,42 @@ pub async fn run_direct_stdio(config: SupervisorConfig) -> Result<()> {
                 runtime.stop().await;
                 runtime.state.read_only_tools.clear();
                 runtime.state.tools_list_response = None;
-                let recycled_detached = runtime.recycle_detached_daemon().await;
-                let suffix = if recycled_detached {
-                    "and the detached backend daemon were restarted"
-                } else {
-                    "was restarted"
+                let recycled_detached = tokio::select! {
+                    _ = terminate.recv() => {
+                        info!("SIGTERM received during detached daemon recycle in direct stdio mode; exiting");
+                        return Ok(());
+                    }
+                    _ = interrupt.recv() => {
+                        info!("SIGINT received during detached daemon recycle in direct stdio mode; exiting");
+                        return Ok(());
+                    }
+                    recycled = runtime.recycle_detached_daemon() => recycled,
                 };
-                let message = if mutating {
-                    format!(
-                        "supervised MCP backend did not answer within {}s. The operation outcome is unknown: the effect may already be applied, so inspect canonical state before retrying. The abandoned request was not replayed and the backend {suffix}.",
-                        deadline.as_secs()
-                    )
+                if !expects_response {
+                    Vec::new()
                 } else {
-                    format!(
-                        "supervised MCP backend did not answer within {}s; the read was abandoned and the backend {suffix}",
-                        deadline.as_secs()
-                    )
-                };
-                vec![json_rpc_error_value(
-                    &request_id,
-                    SUPERVISOR_BACKEND_ERROR,
-                    message,
-                )]
+                    let suffix = if recycled_detached {
+                        "and the detached backend daemon were restarted"
+                    } else {
+                        "was restarted"
+                    };
+                    let message = if mutating {
+                        format!(
+                            "supervised MCP backend did not answer within {}s. The operation outcome is unknown: the effect may already be applied, so inspect canonical state before retrying. The abandoned request was not replayed and the backend {suffix}.",
+                            deadline.as_secs()
+                        )
+                    } else {
+                        format!(
+                            "supervised MCP backend did not answer within {}s; the read was abandoned and the backend {suffix}",
+                            deadline.as_secs()
+                        )
+                    };
+                    vec![json_rpc_error_value(
+                        &request_id,
+                        SUPERVISOR_BACKEND_ERROR,
+                        message,
+                    )]
+                }
             }
         };
         for message in messages {

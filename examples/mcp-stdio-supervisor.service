@@ -1,0 +1,24 @@
+[Unit]
+Description=MCP Stdio Supervisor Daemon (Unix Broker + Loopback HTTP Facade)
+Documentation=https://github.com/Stranmor/mcp-stdio-supervisor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/bin/mcp-stdio-supervisor --config %h/.config/mcp-supervisor/supervisor.json --check
+ExecStart=/usr/local/bin/mcp-stdio-supervisor \
+  --config %h/.config/mcp-supervisor/supervisor.json \
+  --daemon \
+  --http 127.0.0.1:9723
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=15
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=%t/my-mcp
+
+[Install]
+WantedBy=default.target

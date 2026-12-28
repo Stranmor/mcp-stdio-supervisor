@@ -1,15 +1,25 @@
 //! JSON-RPC 2.0 framing, MCP protocol version pinning, and fail-closed replay classification.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::info;
 
 /// Maximum JSON-RPC / broker / HTTP frame size (64 MiB).
 pub const MAX_BROKER_FRAME_BYTES: usize = 64 * 1024 * 1024;
+
+/// Aggregate in-flight payload memory budget shared across HTTP and Unix broker connections (128 MiB).
+pub const MAX_INFLIGHT_PAYLOAD_BYTES: usize = 128 * 1024 * 1024;
+
+/// Safety cap on paginated `tools/list` pages walked during bootstrap catalog refresh.
+pub const MAX_TOOLS_LIST_PAGES: usize = 64;
+
+const BUDGET_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Backend crashed, timed out, or failed after safe replay.
 pub const SUPERVISOR_BACKEND_ERROR: i32 = -32_080;
@@ -168,6 +178,13 @@ pub fn classify_request(request: &ParsedRequest, state: &ProtocolState) -> Reque
     RequestPolicy::MUTATING
 }
 
+/// Returns `true` when a `tools/list` request specifies a non-null pagination cursor.
+pub fn tools_list_has_cursor(request: &Value) -> bool {
+    request
+        .pointer("/params/cursor")
+        .is_some_and(|value| !value.is_null())
+}
+
 /// Updates backend-side protocol state from a successful `initialize` or `tools/list` response.
 pub fn update_protocol_state(
     state: &mut ProtocolState,
@@ -182,10 +199,16 @@ pub fn update_protocol_state(
         state.initialize_request = Some(initialize_request_for_response(request, response));
         state.initialize_response = Some(response.clone());
     } else if parsed.method == "tools/list" {
-        state.read_only_tools = read_only_tools(response);
-        state.tools_list_response = Some(response.clone());
+        if tools_list_has_cursor(request) {
+            // Paginated continuation page: merge discovered read-only tools without clobbering page 1.
+            state.read_only_tools.extend(read_only_tools(response));
+        } else {
+            state.read_only_tools = read_only_tools(response);
+            state.tools_list_response = Some(response.clone());
+        }
         info!(
             count = state.read_only_tools.len(),
+            paginated = tools_list_has_cursor(request),
             "refreshed replay-safe MCP tool catalog"
         );
     }
@@ -212,8 +235,12 @@ pub fn update_client_protocol_state(
         state.initialize_request = Some(initialize_request_for_response(request, response));
         state.initialize_response = Some(response.clone());
     } else if parsed.method == "tools/list" {
-        state.read_only_tools = read_only_tools(response);
-        state.tools_list_response = Some(response.clone());
+        if tools_list_has_cursor(request) {
+            state.read_only_tools.extend(read_only_tools(response));
+        } else {
+            state.read_only_tools = read_only_tools(response);
+            state.tools_list_response = Some(response.clone());
+        }
     }
 }
 
@@ -332,6 +359,63 @@ pub fn json_rpc_error_value(id: &Value, code: i32, message: impl Into<String>) -
     })
 }
 
+/// Reads a single newline-delimited UTF-8 frame without allocating beyond `max_bytes`,
+/// optionally charging acquired memory against a shared aggregate payload budget semaphore.
+pub async fn read_bounded_line_with_budget<R>(
+    reader: &mut BufReader<R>,
+    max_bytes: usize,
+    budget: Option<&Arc<Semaphore>>,
+) -> Result<Option<(String, Vec<OwnedSemaphorePermit>)>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut raw = Vec::new();
+    let mut permits = Vec::new();
+    let mut reserved = 0_usize;
+
+    loop {
+        let buf = reader.fill_buf().await?;
+        if buf.is_empty() {
+            if raw.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        let (take, found_newline) = match buf.iter().position(|byte| *byte == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (buf.len(), false),
+        };
+        let next_len = raw
+            .len()
+            .checked_add(take)
+            .context("frame length overflow")?;
+        anyhow::ensure!(next_len <= max_bytes, "frame exceeds size limit");
+        if let Some(sem) = budget {
+            while reserved < next_len {
+                let chunk = BUDGET_CHUNK_BYTES
+                    .min(max_bytes.saturating_sub(reserved))
+                    .max(1);
+                let chunk_u32 = u32::try_from(chunk).context("budget chunk overflow")?;
+                let permit = Arc::clone(sem)
+                    .try_acquire_many_owned(chunk_u32)
+                    .map_err(|_| {
+                        anyhow::anyhow!("aggregate in-flight payload memory budget exhausted")
+                    })?;
+                reserved = reserved.saturating_add(chunk);
+                permits.push(permit);
+            }
+        }
+        raw.extend_from_slice(&buf[..take]);
+        reader.consume(take);
+        if found_newline {
+            break;
+        }
+    }
+
+    let line = String::from_utf8(raw).context("frame is not valid UTF-8")?;
+    Ok(Some((line, permits)))
+}
+
 /// Reads a single newline-delimited UTF-8 frame without allocating beyond `max_bytes`.
 pub async fn read_bounded_line<R>(
     reader: &mut BufReader<R>,
@@ -340,17 +424,9 @@ pub async fn read_bounded_line<R>(
 where
     R: tokio::io::AsyncRead + Unpin,
 {
-    let mut raw = Vec::new();
-    let bytes = reader
-        .take((max_bytes + 1) as u64)
-        .read_until(b'\n', &mut raw)
-        .await?;
-    if bytes == 0 {
-        return Ok(None);
-    }
-    anyhow::ensure!(raw.len() <= max_bytes, "frame exceeds size limit");
-    let line = String::from_utf8(raw).context("frame is not valid UTF-8")?;
-    Ok(Some(line))
+    Ok(read_bounded_line_with_budget(reader, max_bytes, None)
+        .await?
+        .map(|(line, _)| line))
 }
 
 /// Serializes one JSON value as a newline-terminated frame and flushes the writer.
@@ -482,5 +558,91 @@ mod tests {
             read_bounded_line(&mut oversized_reader, 8).await.is_err(),
             "frame exceeding max_bytes must fail closed"
         );
+    }
+
+    #[test]
+    fn paginated_tools_list_merges_read_only_tools_without_overwriting_page_one() {
+        let mut state = ProtocolState::default();
+        let req1 = json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}});
+        let parsed1 = parse_request(&req1).unwrap();
+        let resp1 = json!({
+            "jsonrpc":"2.0","id":1,
+            "result":{
+                "tools":[{"name":"health","annotations":{"readOnlyHint":true}}],
+                "nextCursor":"page-2"
+            }
+        });
+        update_protocol_state(&mut state, &req1, &parsed1, &resp1);
+        assert!(state.read_only_tools.contains("health"));
+        assert_eq!(
+            state
+                .tools_list_response
+                .as_ref()
+                .and_then(|v| v.pointer("/result/nextCursor"))
+                .and_then(Value::as_str),
+            Some("page-2")
+        );
+
+        let req2 =
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"cursor":"page-2"}});
+        let parsed2 = parse_request(&req2).unwrap();
+        let resp2 = json!({
+            "jsonrpc":"2.0","id":2,
+            "result":{
+                "tools":[
+                    {"name":"status","annotations":{"readOnlyHint":true}},
+                    {"name":"mutate","annotations":{"readOnlyHint":false}}
+                ]
+            }
+        });
+        update_protocol_state(&mut state, &req2, &parsed2, &resp2);
+        assert!(state.read_only_tools.contains("health"));
+        assert!(state.read_only_tools.contains("status"));
+        assert!(!state.read_only_tools.contains("mutate"));
+        // Cached page-1 response remains intact for non-cursor fast-path requests.
+        assert_eq!(
+            state
+                .tools_list_response
+                .as_ref()
+                .and_then(|v| v.pointer("/result/tools/0/name"))
+                .and_then(Value::as_str),
+            Some("health")
+        );
+    }
+
+    mod protocol_pbt {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(256))]
+
+            #[test]
+            fn pbt_validate_protocol_version_matches_strict_yyyy_mm_dd(
+                year in 1970u16..=2999u16,
+                month in 1u8..=12u8,
+                day in 1u8..=28u8,
+            ) {
+                let valid = format!("{year:04}-{month:02}-{day:02}");
+                prop_assert!(validate_protocol_version(&valid).is_ok());
+                let bad_sep = format!("{year:04}/{month:02}/{day:02}");
+                prop_assert!(validate_protocol_version(&bad_sep).is_err());
+                let too_long = format!("{valid}0");
+                prop_assert!(validate_protocol_version(&too_long).is_err());
+            }
+
+            #[test]
+            fn pbt_uncatalogued_tools_always_fail_closed_as_mutating(
+                tool_name in "[a-z_]{1,24}",
+            ) {
+                let state = ProtocolState::default();
+                let req = ParsedRequest {
+                    id: json!(1),
+                    method: "tools/call".into(),
+                    tool_name: Some(tool_name),
+                };
+                prop_assert_eq!(classify_request(&req, &state), RequestPolicy::MUTATING);
+            }
+        }
     }
 }

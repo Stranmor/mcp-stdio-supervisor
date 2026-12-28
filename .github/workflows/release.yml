@@ -7,25 +7,34 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   release:
-    name: Build & Publish Static Linux Binary
+    name: Test, Build, Attest & Publish Static Linux Binary
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust stable with musl target
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: x86_64-unknown-linux-musl
 
       - name: Cache Cargo registry & build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Run full test suite on static musl target before publishing
+        run: |
+          cargo build --locked --target x86_64-unknown-linux-musl --example mcp-stdio-supervisor-fixture
+          cargo test --locked --target x86_64-unknown-linux-musl
 
       - name: Build static x86_64-unknown-linux-musl binary
         run: cargo build --release --locked --target x86_64-unknown-linux-musl --bin mcp-stdio-supervisor
@@ -36,6 +45,7 @@ jobs:
         run: |
           set -euo pipefail
           BIN="target/x86_64-unknown-linux-musl/release/mcp-stdio-supervisor"
+          test ! -e "target/x86_64-unknown-linux-musl/release/mcp-stdio-supervisor-fixture"
           strip "$BIN"
           file "$BIN"
           "$BIN" --version
@@ -43,10 +53,17 @@ jobs:
           mkdir -p "$STAGE/examples"
           cp "$BIN" "$STAGE/mcp-stdio-supervisor"
           cp README.md LICENSE CHANGELOG.md SECURITY.md "$STAGE/"
-          cp examples/supervisor.example.json "$STAGE/examples/"
+          cp examples/supervisor.example.json examples/mcp-stdio-supervisor.service "$STAGE/examples/"
           tar -czf "${STAGE}.tar.gz" "$STAGE"
           sha256sum "${STAGE}.tar.gz" > SHA256SUMS
           cat SHA256SUMS
+
+      - name: Attest build provenance (SLSA)
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: |
+            mcp-stdio-supervisor-${{ github.ref_name }}-x86_64-unknown-linux-musl.tar.gz
+            SHA256SUMS
 
       - name: Create or update GitHub Release
         env:
@@ -58,21 +75,22 @@ jobs:
           cat > RELEASE_NOTES.md <<EOF
           ## mcp-stdio-supervisor ${TAG}
 
-          Modular Rust stdio supervisor, multi-client Unix-socket broker, and hardened loopback Streamable HTTP facade for stateful MCP backends.
+          Hardened Rust stdio supervisor, multi-client Unix-socket broker, and loopback Streamable HTTP facade for stateful MCP backends.
 
           ### Highlights
-          - **Modular crate architecture:** clean separation across \`config\`, \`protocol\`, \`process\`, \`runtime\`, \`broker\`, and \`http\` modules with strict \`RUSTDOCFLAGS=-D warnings\` documentation.
-          - **Fail-closed replay safety:** dynamically learns \`annotations.readOnlyHint: true\` from \`tools/list\`, safely replays read-only calls once after restart, and returns explicit \`-32080\` unknown-outcome errors for mutations.
-          - **Non-blocking control-plane cache (\`RwLock\`):** serves \`initialize\` and \`tools/list\` concurrently without blocking on long-running backend calls.
-          - **Hardened loopback HTTP/1.1 facade (\`POST /mcp\`):** loopback-only bind, strict \`Host\`/\`Origin\` DNS-rebinding guards, constant-time \`0600\` Bearer auth, RFC 9112 §9.6 graceful half-close, bounded concurrency/timeouts, and \`proptest\` fuzz coverage.
-          - **PID-verified detached daemon recycling:** verifies both \`/proc/<pid>/stat\` start time and \`/proc/<pid>/cmdline\` basenames before signalling.
+          - **Graceful stop & direct signal delivery:** stops backends via stdin EOF → \`SIGTERM\` (1.5 s grace) → \`SIGKILL\` using direct \`libc::kill\` syscalls (no \`/bin/kill\` subprocess dependency).
+          - **Complete paginated \`tools/list\` learning:** walks \`nextCursor\` pages before classifying read-only replay safety and enforces read-only deadlines on cold-start direct stdio and broker calls.
+          - **Atomic \`O_NOFOLLOW | O_NONBLOCK\` + \`fstat\` hygiene:** verifies owner UID and \`0600\` permissions on open file descriptors for configs, secret sources, locks, HTTP Bearer tokens, and detached daemon PID files.
+          - **Hardened HTTP/1.1 & Unix broker transport:** full \`127.0.0.0/8\` loopback support, \`Expect: 100-continue\` / \`417\`, duplicate header rejection, auth/Host checks before \`405\`, shared 128 MiB in-flight payload budget, 64-connection Unix broker cap, and explicit \`-32082\` framing errors.
+          - **Production-only binary & SLSA provenance:** test fixture moved to \`examples/\`; release tarball ships static \`x86_64-unknown-linux-musl\` binary, systemd user unit example, \`SHA256SUMS\`, and GitHub SLSA build provenance attestation.
 
           ### Install static Linux x86_64 binary
           \`\`\`bash
-          curl -LO https://github.com/Stranmor/mcp-stdio-supervisor/releases/download/${TAG}/${ARCHIVE}
-          curl -LO https://github.com/Stranmor/mcp-stdio-supervisor/releases/download/${TAG}/SHA256SUMS
+          RELEASE_BASE="https://github.com/Stranmor/mcp-stdio-supervisor/releases/download/${TAG}"
+          curl -fsSLO "\${RELEASE_BASE}/${ARCHIVE}"
+          curl -fsSLO "\${RELEASE_BASE}/SHA256SUMS"
           sha256sum -c SHA256SUMS
-          tar -xzf ${ARCHIVE}
+          tar -xzf "${ARCHIVE}"
           ./mcp-stdio-supervisor-${TAG}-x86_64-unknown-linux-musl/mcp-stdio-supervisor --version
           \`\`\`
           EOF

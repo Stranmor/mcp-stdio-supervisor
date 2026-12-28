@@ -3,6 +3,7 @@
   "backend": {
     "executable": "/usr/local/bin/my-mcp-server",
     "args": ["--stdio"],
+    "cwd": "/var/lib/my-mcp",
     "protocol_version": "2025-11-25",
     "detached_daemon_pid_file": "/run/user/1000/my-mcp/daemon.lock",
     "detached_daemon_markers": ["my-mcp-server"]
@@ -18,6 +19,13 @@
         "path": "/etc/my-mcp/secrets.env",
         "keys": ["API_TOKEN"]
       }
+    ],
+    "sops": [
+      {
+        "env": "SIGNING_SECRET",
+        "path": "/etc/my-mcp/secrets.sops.yaml",
+        "key": "signing_secret"
+      }
     ]
   },
   "exclusive_locks": ["/run/user/1000/my-mcp/session.lock"],
@@ -28,6 +36,7 @@
     "socket_path": "/run/user/1000/my-mcp/broker.sock",
     "lock_path": "/run/user/1000/my-mcp/broker.lock",
     "connect_timeout_ms": 10000,
+    "systemd_unit": "mcp-stdio-supervisor.service",
     "http_auth_token_file": "/etc/my-mcp/http-bearer.token"
   }
 }

@@ -27,15 +27,19 @@ use crate::http::{
 };
 use crate::process::SHUTDOWN_DEADLINE;
 use crate::protocol::{
-    ClientBootstrap, MAX_BROKER_FRAME_BYTES, ProtocolState, SUPERVISOR_BACKEND_ERROR,
-    SUPERVISOR_PROTOCOL_ERROR, classify_request, initialize_protocol_version,
-    is_always_read_only_method, json_rpc_error_value, parse_request, read_bounded_line,
-    response_with_id, update_client_protocol_state, validate_bootstrap, write_json_line,
+    ClientBootstrap, MAX_BROKER_FRAME_BYTES, MAX_INFLIGHT_PAYLOAD_BYTES, ProtocolState,
+    SUPERVISOR_BACKEND_ERROR, SUPERVISOR_PROTOCOL_ERROR, classify_request,
+    initialize_protocol_version, is_always_read_only_method, json_rpc_error_value, parse_request,
+    read_bounded_line, read_bounded_line_with_budget, response_with_id, tools_list_has_cursor,
+    update_client_protocol_state, validate_bootstrap, write_json_line,
 };
 use crate::runtime::Runtime;
 
 /// Wire protocol version spoken over the local Unix-socket broker.
 pub const BROKER_PROTOCOL_VERSION: u32 = 1;
+
+/// Maximum concurrent Unix-socket broker connections accepted by the daemon.
+pub const MAX_CONCURRENT_BROKER_CONNECTIONS: usize = 64;
 
 /// Maximum time the broker waits for a single request frame after accept.
 pub const BROKER_FRAME_READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -107,6 +111,51 @@ impl BrokerRuntime {
                 SUPERVISOR_PROTOCOL_ERROR,
                 format!("client bootstrap was rejected: {error}"),
             )];
+        }
+        // On cold start or after `notifications/tools/list_changed`, ensure the
+        // tool catalog is refreshed BEFORE classifying `tools/call` so read-only
+        // tools receive the fast read-only deadline instead of falling back to
+        // the 240s mutating ceiling and unknown-outcome timeout wording.
+        if request_method == "tools/call" && self.cache.read().await.tools_list_response.is_none() {
+            let ro_deadline = Duration::from_secs(read_only_request_deadline_secs());
+            match timeout(ro_deadline, runtime.ensure_catalog_ready()).await {
+                Ok(Ok(())) => {
+                    self.cache.write().await.update_from(&runtime.state);
+                }
+                Ok(Err(error)) => {
+                    warn!(error = %error, "broker cold catalog refresh failed");
+                    self.cache.write().await.update_from(&runtime.state);
+                    return vec![json_rpc_error_value(
+                        &request_id,
+                        SUPERVISOR_BACKEND_ERROR,
+                        "The MCP backend failed to refresh its tool catalog before executing the request. The client transport remains active; retry the request.",
+                    )];
+                }
+                Err(_) => {
+                    warn!(
+                        deadline_seconds = ro_deadline.as_secs(),
+                        "broker cold catalog refresh exceeded read-only deadline; recycling backend"
+                    );
+                    runtime.stop().await;
+                    runtime.state.read_only_tools.clear();
+                    runtime.state.tools_list_response = None;
+                    let recycled_detached = runtime.recycle_detached_daemon().await;
+                    self.cache.write().await.update_from(&runtime.state);
+                    let suffix = if recycled_detached {
+                        "and the detached backend daemon were restarted"
+                    } else {
+                        "was restarted"
+                    };
+                    return vec![json_rpc_error_value(
+                        &request_id,
+                        SUPERVISOR_BACKEND_ERROR,
+                        format!(
+                            "supervised MCP backend did not answer catalog refresh within {}s; the request was not sent and the backend {suffix}",
+                            ro_deadline.as_secs()
+                        ),
+                    )];
+                }
+            }
         }
         // Every client request is serialized behind this one backend, so an
         // exchange that never returns freezes the whole tooling surface: reads,
@@ -200,7 +249,7 @@ impl BrokerRuntime {
             "notifications/initialized" if cache.initialized_notification.is_some() => {
                 Some(Vec::new())
             }
-            "tools/list" => {
+            "tools/list" if !tools_list_has_cursor(request) => {
                 let response = cache.tools_list_response.as_ref()?;
                 Some(vec![response_with_id(response.clone(), &parsed.id)])
             }
@@ -300,7 +349,9 @@ pub async fn run_broker_daemon(
     };
     let runtime = Arc::new(BrokerRuntime::new(config));
     info!(socket = %broker.socket_path.display(), "shared MCP broker is ready");
+    let broker_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_BROKER_CONNECTIONS));
     let http_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_HTTP_CONNECTIONS));
+    let payload_budget = Arc::new(Semaphore::new(MAX_INFLIGHT_PAYLOAD_BYTES));
 
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .context("register SIGTERM handler")?;
@@ -310,9 +361,16 @@ pub async fn run_broker_daemon(
         tokio::select! {
             accepted = listener.accept() => {
                 let (stream, _) = accepted.context("accept broker client")?;
+                let Ok(permit) = Arc::clone(&broker_permits).try_acquire_owned() else {
+                    warn!("Unix broker concurrency limit reached; rejecting connection");
+                    drop(stream);
+                    continue;
+                };
                 let runtime = Arc::clone(&runtime);
+                let payload_budget = Arc::clone(&payload_budget);
                 tokio::spawn(async move {
-                    if let Err(error) = handle_broker_connection(stream, runtime).await {
+                    let _permit = permit;
+                    if let Err(error) = handle_broker_connection(stream, runtime, payload_budget).await {
                         warn!(error = %error, "broker client request failed");
                     }
                 });
@@ -332,10 +390,11 @@ pub async fn run_broker_daemon(
                     };
                     let runtime = Arc::clone(&runtime);
                     let http_auth_token = http_auth_token.clone();
+                    let payload_budget = Arc::clone(&payload_budget);
                     tokio::spawn(async move {
                         let _permit = permit;
                         if let Err(error) =
-                            handle_http_connection(stream, peer, bound_port, runtime, http_auth_token)
+                            handle_http_connection(stream, peer, bound_port, runtime, http_auth_token, payload_budget)
                                 .await
                         {
                             warn!(error = %error, "HTTP client request failed");
@@ -361,23 +420,71 @@ pub async fn run_broker_daemon(
     Ok(())
 }
 
-async fn handle_broker_connection(stream: UnixStream, runtime: Arc<BrokerRuntime>) -> Result<()> {
+async fn write_broker_protocol_error<W>(writer: &mut BufWriter<W>, message: String) -> Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let response = BrokerResponse {
+        version: BROKER_PROTOCOL_VERSION,
+        messages: vec![json_rpc_error_value(
+            &Value::Null,
+            SUPERVISOR_PROTOCOL_ERROR,
+            message,
+        )],
+    };
+    write_json_line(writer, &serde_json::to_value(response)?).await
+}
+
+async fn handle_broker_connection(
+    stream: UnixStream,
+    runtime: Arc<BrokerRuntime>,
+    payload_budget: Arc<Semaphore>,
+) -> Result<()> {
     let (read_half, write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
     let mut writer = BufWriter::new(write_half);
-    let line = timeout(
+    let (line, _budget_permits) = match timeout(
         BROKER_FRAME_READ_TIMEOUT,
-        read_bounded_line(&mut reader, MAX_BROKER_FRAME_BYTES),
+        read_bounded_line_with_budget(&mut reader, MAX_BROKER_FRAME_BYTES, Some(&payload_budget)),
     )
     .await
-    .context("broker request read timed out")??
-    .context("broker client disconnected before sending a request")?;
-    let envelope: BrokerRequest = serde_json::from_str(line.trim_end_matches(['\r', '\n']))
-        .context("parse broker request envelope")?;
-    anyhow::ensure!(
-        envelope.version == BROKER_PROTOCOL_VERSION,
-        "unsupported broker protocol version"
-    );
+    {
+        Ok(Ok(Some(res))) => res,
+        Ok(Ok(None)) => return Ok(()),
+        Ok(Err(error)) => {
+            let _ =
+                write_broker_protocol_error(&mut writer, format!("broker frame rejected: {error}"))
+                    .await;
+            return Err(error);
+        }
+        Err(_) => {
+            let _ = write_broker_protocol_error(
+                &mut writer,
+                "broker request read timed out".to_string(),
+            )
+            .await;
+            bail!("broker request read timed out");
+        }
+    };
+    let envelope: BrokerRequest = match serde_json::from_str(line.trim_end_matches(['\r', '\n'])) {
+        Ok(envelope) => envelope,
+        Err(error) => {
+            let _ = write_broker_protocol_error(
+                &mut writer,
+                format!("invalid broker request envelope: {error}"),
+            )
+            .await;
+            return Err(error).context("parse broker request envelope");
+        }
+    };
+    if envelope.version != BROKER_PROTOCOL_VERSION {
+        let message = format!(
+            "unsupported broker protocol version {}; expected {}",
+            envelope.version, BROKER_PROTOCOL_VERSION
+        );
+        let _ = write_broker_protocol_error(&mut writer, message.clone()).await;
+        bail!("{message}");
+    }
 
     let messages = runtime.handle(&envelope.bootstrap, envelope.request).await;
     let response = BrokerResponse {
@@ -443,8 +550,7 @@ pub async fn run_broker_client(config: SupervisorConfig) -> Result<()> {
         // Never replay a tools/call across a daemon disconnect/restart using
         // stale gen-1 client permissions: only always-read-only protocol methods
         // retry across broker reconnects, and a disconnect clears local cache.
-        let reconnect_replay_safe = policy.replay_safe
-            && (parsed.method != "tools/call" || is_always_read_only_method(&parsed.method));
+        let reconnect_replay_safe = policy.replay_safe && parsed.method != "tools/call";
         let envelope = BrokerRequest {
             version: BROKER_PROTOCOL_VERSION,
             bootstrap: state.bootstrap(),
@@ -531,10 +637,14 @@ async fn broker_roundtrip_once(
     let mut writer = BufWriter::new(write_half);
     write_json_line(&mut writer, &serde_json::to_value(envelope)?).await?;
 
-    let line = read_bounded_line(&mut reader, MAX_BROKER_FRAME_BYTES)
-        .await
-        .context("read broker response")?
-        .context("broker closed the request connection before responding")?;
+    let response_timeout = Duration::from_secs(request_deadline_secs().saturating_add(30));
+    let line = timeout(
+        response_timeout,
+        read_bounded_line(&mut reader, MAX_BROKER_FRAME_BYTES),
+    )
+    .await
+    .context("broker response timed out")??
+    .context("broker closed the request connection before responding")?;
     serde_json::from_str(line.trim_end_matches(['\r', '\n']))
         .context("parse broker response envelope")
 }

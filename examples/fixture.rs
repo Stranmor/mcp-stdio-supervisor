@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::time::{Duration, sleep};
 
 #[tokio::main]
@@ -12,10 +13,15 @@ async fn main() -> Result<()> {
     );
     let generation = next_generation(&generation_file)?;
     let crash_first_health = std::env::var("FIXTURE_CRASH_ON_FIRST_HEALTH").as_deref() == Ok("1");
+    let crash_first_status = std::env::var("FIXTURE_CRASH_ON_FIRST_STATUS").as_deref() == Ok("1");
     let crash_mutation = std::env::var("FIXTURE_CRASH_ON_MUTATION").as_deref() == Ok("1");
     let drop_health_ro_on_gen2 =
         std::env::var("FIXTURE_DROP_HEALTH_READ_ONLY_ON_GEN2").as_deref() == Ok("1");
+    let paginated_tools = std::env::var("FIXTURE_PAGINATED_TOOLS").as_deref() == Ok("1");
     let require_initialize = std::env::var("FIXTURE_REQUIRE_INITIALIZE").as_deref() == Ok("1");
+    let ignore_stdin_eof = std::env::var("FIXTURE_IGNORE_STDIN_EOF").as_deref() == Ok("1");
+    let ignore_sigterm = std::env::var("FIXTURE_IGNORE_SIGTERM").as_deref() == Ok("1");
+    let term_marker_file = std::env::var_os("FIXTURE_TERM_MARKER_FILE").map(PathBuf::from);
     let negotiate_protocol_version = std::env::var("FIXTURE_NEGOTIATE_PROTOCOL_VERSION").ok();
     let initialized_count_file =
         std::env::var_os("FIXTURE_INITIALIZED_COUNT_FILE").map(PathBuf::from);
@@ -39,12 +45,51 @@ async fn main() -> Result<()> {
     if let Some(path) = &pid_file {
         std::fs::write(path, std::process::id().to_string())?;
     }
+
+    let mut sigterm = if ignore_sigterm || term_marker_file.is_some() {
+        Some(signal(SignalKind::terminate())?)
+    } else {
+        None
+    };
+
     let mut stdin = BufReader::new(tokio::io::stdin());
     let mut stdout = BufWriter::new(tokio::io::stdout());
     let mut line = String::new();
     loop {
         line.clear();
-        if stdin.read_line(&mut line).await? == 0 {
+        let read_bytes = if let Some(sig) = sigterm.as_mut() {
+            tokio::select! {
+                biased;
+                _ = sig.recv() => {
+                    if let Some(path) = &term_marker_file {
+                        let _ = std::fs::write(path, "sigterm");
+                    }
+                    if ignore_sigterm {
+                        continue;
+                    }
+                    return Ok(());
+                }
+                res = stdin.read_line(&mut line) => res?,
+            }
+        } else {
+            stdin.read_line(&mut line).await?
+        };
+        if read_bytes == 0 {
+            if ignore_stdin_eof {
+                if let Some(sig) = sigterm.as_mut() {
+                    loop {
+                        let _ = sig.recv().await;
+                        if let Some(path) = &term_marker_file {
+                            let _ = std::fs::write(path, "sigterm");
+                        }
+                        if !ignore_sigterm {
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    sleep(Duration::from_secs(60)).await;
+                }
+            }
             return Ok(());
         }
         let value: Value = serde_json::from_str(line.trim_end_matches(['\r', '\n']))?;
@@ -113,14 +158,38 @@ async fn main() -> Result<()> {
                 "capabilities":{"tools":{"listChanged":false}},
                 "serverInfo":{"name":"supervisor-fixture","version":"1"}
             }),
-            "tools/list" => json!({"tools":[
-                {"name":"health","description":"read","inputSchema":{"type":"object"},"annotations":{"readOnlyHint": !(drop_health_ro_on_gen2 && generation >= 2)}},
-                {"name":"mutate","description":"write","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}}
-            ]}),
+            "tools/list" => {
+                let health_ro = !(drop_health_ro_on_gen2 && generation >= 2);
+                if paginated_tools {
+                    match value.pointer("/params/cursor").and_then(Value::as_str) {
+                        None => json!({
+                            "tools": [
+                                {"name":"health","description":"read","inputSchema":{"type":"object"},"annotations":{"readOnlyHint": health_ro}}
+                            ],
+                            "nextCursor": "page-2"
+                        }),
+                        Some("page-2") => json!({
+                            "tools": [
+                                {"name":"status","description":"read page 2","inputSchema":{"type":"object"},"annotations":{"readOnlyHint": true}},
+                                {"name":"mutate","description":"write","inputSchema":{"type":"object"},"annotations":{"readOnlyHint": false}}
+                            ]
+                        }),
+                        Some(_) => json!({"tools": []}),
+                    }
+                } else {
+                    json!({"tools":[
+                        {"name":"health","description":"read","inputSchema":{"type":"object"},"annotations":{"readOnlyHint": health_ro}},
+                        {"name":"mutate","description":"write","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}}
+                    ]})
+                }
+            }
             "tools/call" => {
                 let name = tool_name;
                 if name == "health" && crash_first_health && generation == 1 {
                     std::process::exit(42);
+                }
+                if name == "status" && crash_first_status && generation == 1 {
+                    std::process::exit(45);
                 }
                 if name == "mutate" && crash_mutation {
                     std::process::exit(43);
