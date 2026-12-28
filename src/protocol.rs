@@ -222,6 +222,21 @@ pub fn tools_list_has_next_cursor(response: &Value) -> bool {
         .is_some_and(|cursor| !cursor.is_empty())
 }
 
+fn apply_paginated_tools_page(state: &mut ProtocolState, response: &Value) {
+    if let Some(tools) = response.pointer("/result/tools").and_then(Value::as_array) {
+        for tool in tools {
+            if let Some(name) = tool.get("name").and_then(Value::as_str) {
+                if tool_is_read_only(tool) {
+                    state.read_only_tools.insert(name.to_owned());
+                } else {
+                    state.read_only_tools.remove(name);
+                }
+            }
+        }
+    }
+    state.catalog_complete = false;
+}
+
 /// Updates backend-side protocol state from a successful `initialize` or `tools/list` response.
 pub fn update_protocol_state(
     state: &mut ProtocolState,
@@ -237,13 +252,14 @@ pub fn update_protocol_state(
         state.initialize_response = Some(response.clone());
     } else if parsed.method == "tools/list" {
         if tools_list_has_cursor(request) {
-            // Paginated continuation page: merge discovered read-only tools without clobbering page 1.
-            state.read_only_tools.extend(read_only_tools(response));
+            // Paginated continuation page: merge read-only tools, evict any tool on this page
+            // whose readOnlyHint was revoked, and mark catalog incomplete so removals refresh.
+            apply_paginated_tools_page(state, response);
         } else if tools_list_has_next_cursor(response) {
-            // Unpaginated page 1 of a multi-page catalog: preserve any already-merged page-2+
-            // tools and keep `catalog_complete = false` so cold/post-invalidation `tools/call`
-            // triggers full paginated discovery instead of demoting page-2+ tools.
-            state.read_only_tools.extend(read_only_tools(response));
+            // Unpaginated page 1 of a multi-page catalog: update page-1 hints without clobbering
+            // page-2+ tools and keep `catalog_complete = false` so cold/post-invalidation
+            // `tools/call` triggers full paginated discovery.
+            apply_paginated_tools_page(state, response);
             state.tools_list_response = Some(response.clone());
         } else {
             state.read_only_tools = read_only_tools(response);
@@ -281,9 +297,9 @@ pub fn update_client_protocol_state(
         state.initialize_response = Some(response.clone());
     } else if parsed.method == "tools/list" {
         if tools_list_has_cursor(request) {
-            state.read_only_tools.extend(read_only_tools(response));
+            apply_paginated_tools_page(state, response);
         } else if tools_list_has_next_cursor(response) {
-            state.read_only_tools.extend(read_only_tools(response));
+            apply_paginated_tools_page(state, response);
             state.tools_list_response = Some(response.clone());
         } else {
             state.read_only_tools = read_only_tools(response);
@@ -634,6 +650,54 @@ mod tests {
             read_bounded_line(&mut oversized_reader, 8).await.is_err(),
             "frame exceeding max_bytes must fail closed"
         );
+    }
+
+    #[test]
+    fn paginated_tools_list_revokes_changed_read_only_hint_and_invalidates_catalog_complete() {
+        let mut state = ProtocolState {
+            read_only_tools: ["health".to_string(), "page2_ro".to_string()]
+                .into_iter()
+                .collect(),
+            catalog_complete: true,
+            ..ProtocolState::default()
+        };
+        let req_p1 = json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}});
+        let parsed_p1 = parse_request(&req_p1).unwrap();
+        let resp_p1 = json!({
+            "jsonrpc":"2.0","id":1,
+            "result":{
+                "tools":[{"name":"health","annotations":{"readOnlyHint":false}}],
+                "nextCursor":"p2"
+            }
+        });
+        update_protocol_state(&mut state, &req_p1, &parsed_p1, &resp_p1);
+        assert!(
+            !state.read_only_tools.contains("health"),
+            "revoked readOnlyHint on page 1 must be evicted immediately"
+        );
+        assert!(state.read_only_tools.contains("page2_ro"));
+        assert!(
+            !state.catalog_complete,
+            "paginated tools/list must clear catalog_complete so removed tools trigger refresh"
+        );
+
+        let mut client_state = ProtocolState {
+            read_only_tools: ["page2_ro".to_string()].into_iter().collect(),
+            catalog_complete: true,
+            ..ProtocolState::default()
+        };
+        let req_p2 = json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"cursor":"p2"}});
+        let parsed_p2 = parse_request(&req_p2).unwrap();
+        let resp_p2 = json!({
+            "jsonrpc":"2.0","id":2,
+            "result":{"tools":[{"name":"page2_ro","annotations":{}}]}
+        });
+        update_client_protocol_state(&mut client_state, &req_p2, &parsed_p2, Some(&resp_p2));
+        assert!(
+            !client_state.read_only_tools.contains("page2_ro"),
+            "revoked readOnlyHint on continuation page must be evicted in client state"
+        );
+        assert!(!client_state.catalog_complete);
     }
 
     #[test]

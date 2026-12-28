@@ -458,29 +458,42 @@ where
             .context("write HTTP 100 Continue")?;
         writer.flush().await.context("flush HTTP 100 Continue")?;
     }
-    // Reserve shared payload memory budget incrementally as body bytes actually
-    // arrive on the wire so a stalling client declaring `Content-Length: 64 MiB`
-    // without sending body bytes holds zero permits and cannot starve other clients.
+    // Reserve shared payload memory budget incrementally in fixed 64 KiB quanta as
+    // body bytes arrive on the wire: a stalling client declaring `Content-Length: 64 MiB`
+    // holds zero permits before sending bytes, and a 1-byte trickle client is bounded
+    // to at most 1,024 permit handles (never one permit object per syscall).
+    const HTTP_BODY_BUDGET_QUANTUM: usize = 64 * 1024;
     enum BodyReadOutcome {
         Complete,
         Truncated,
         Overloaded,
         Io(std::io::Error),
     }
-    let mut body = Vec::with_capacity(content_length.min(64 * 1024));
+    let mut body = Vec::with_capacity(content_length.min(HTTP_BODY_BUDGET_QUANTUM));
     let mut budget_permits: Vec<tokio::sync::OwnedSemaphorePermit> = Vec::new();
+    let mut reserved_bytes: usize = 0;
     let read_res = timeout(body_timeout, async {
         let mut remaining = content_length;
-        let mut scratch = vec![0u8; remaining.min(64 * 1024)];
+        let mut scratch = vec![0u8; remaining.min(HTTP_BODY_BUDGET_QUANTUM)];
         while remaining > 0 {
             let chunk_cap = remaining.min(scratch.len());
             match reader.read(&mut scratch[..chunk_cap]).await {
                 Ok(0) => return BodyReadOutcome::Truncated,
                 Ok(n) => {
-                    let units = u32::try_from(n).unwrap_or(u32::MAX);
-                    match payload_budget.clone().try_acquire_many_owned(units) {
-                        Ok(permit) => budget_permits.push(permit),
-                        Err(_) => return BodyReadOutcome::Overloaded,
+                    let target_len = body.len() + n;
+                    while reserved_bytes < target_len {
+                        let deficit = target_len - reserved_bytes;
+                        let quantum = deficit
+                            .max(HTTP_BODY_BUDGET_QUANTUM)
+                            .min(content_length - reserved_bytes);
+                        let units = u32::try_from(quantum).unwrap_or(u32::MAX);
+                        match payload_budget.clone().try_acquire_many_owned(units) {
+                            Ok(permit) => {
+                                budget_permits.push(permit);
+                                reserved_bytes += quantum;
+                            }
+                            Err(_) => return BodyReadOutcome::Overloaded,
+                        }
                     }
                     body.extend_from_slice(&scratch[..n]);
                     remaining -= n;
@@ -1255,6 +1268,113 @@ mod tests {
         assert!(
             attacker_resp.starts_with("HTTP/1.1 408 Request Timeout\r\n"),
             "expected 408 for stalled 64 MiB body, got {attacker_resp:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bare_cr_duplicate_expect_header_cap_and_quantized_trickle_body_enforced() {
+        // 1. Bare CR inside a header line is rejected with 400 Bad Request
+        let bare_cr =
+            b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:18731\rX-Bad: 1\r\nContent-Length: 0\r\n\r\n";
+        let mut cr_reader = BufReader::new(&bare_cr[..]);
+        assert_eq!(
+            read_http_request_head(&mut cr_reader).await,
+            Err(HttpStatus::BadRequest)
+        );
+
+        // 2. Duplicate Expect headers are rejected with 400 Bad Request
+        let dup_expect = b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:18731\r\nExpect: 100-continue\r\nExpect: 100-continue\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n";
+        let mut exp_reader = BufReader::new(&dup_expect[..]);
+        assert_eq!(
+            read_http_request_head(&mut exp_reader).await,
+            Err(HttpStatus::BadRequest)
+        );
+
+        // 3. Exact MAX_HTTP_HEADER_BYTES boundary passes; +1 byte fails closed with 431
+        let prefix = b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:18731\r\nX-Pad: ";
+        let suffix = b"\r\n\r\n";
+        let exact_pad_len = MAX_HTTP_HEADER_BYTES - prefix.len() - suffix.len();
+        let mut exact_head = Vec::with_capacity(MAX_HTTP_HEADER_BYTES);
+        exact_head.extend_from_slice(prefix);
+        exact_head.extend(std::iter::repeat_n(b'a', exact_pad_len));
+        exact_head.extend_from_slice(suffix);
+        assert_eq!(exact_head.len(), MAX_HTTP_HEADER_BYTES);
+        let mut exact_reader = BufReader::new(&exact_head[..]);
+        assert!(
+            read_http_request_head(&mut exact_reader).await.is_ok(),
+            "header block at exact MAX_HTTP_HEADER_BYTES must be accepted"
+        );
+
+        let mut over_head = Vec::with_capacity(MAX_HTTP_HEADER_BYTES + 1);
+        over_head.extend_from_slice(prefix);
+        over_head.extend(std::iter::repeat_n(b'a', exact_pad_len + 1));
+        over_head.extend_from_slice(suffix);
+        let mut over_reader = BufReader::new(&over_head[..]);
+        assert_eq!(
+            read_http_request_head(&mut over_reader).await,
+            Err(HttpStatus::RequestHeaderFieldsTooLarge)
+        );
+
+        // 4. Quantized budget reserves in 64 KiB steps on tiny trickle chunks and releases cleanly
+        let total_budget = 128 * 1024usize;
+        let shared_budget = Arc::new(Semaphore::new(total_budget));
+        let (mut trickle_client, trickle_server) = tokio::io::duplex(256);
+        let (read_t, write_t) = tokio::io::split(trickle_server);
+        let mut reader_t = BufReader::new(read_t);
+        let mut writer_t = BufWriter::new(write_t);
+        let body_len = 70_000usize;
+        let head = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:18731\r\nContent-Type: application/json\r\nContent-Length: {body_len}\r\n\r\n"
+        );
+        trickle_client.write_all(head.as_bytes()).await.unwrap();
+
+        let budget_clone = Arc::clone(&shared_budget);
+        let server_task = tokio::spawn(async move {
+            let res = handle_http_connection_with_timeouts(
+                &mut reader_t,
+                &mut writer_t,
+                18731,
+                dummy_http_runtime(),
+                None,
+                budget_clone,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            )
+            .await;
+            drop((reader_t, writer_t));
+            res
+        });
+
+        // Send a single byte first: must reserve exactly one 64 KiB quantum (leaving 64 KiB free).
+        trickle_client.write_all(b"{").await.unwrap();
+        trickle_client.flush().await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while shared_budget.available_permits() == total_budget {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "server did not reserve first quantum"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            shared_budget.available_permits(),
+            total_budget - 64 * 1024,
+            "first byte must reserve one 64 KiB quantum"
+        );
+        // Send remaining bytes in small chunks (invalid JSON -> 400, releasing all permits)
+        let mut rem = body_len - 1;
+        let chunk = vec![b' '; 1024];
+        while rem > 0 {
+            let n = rem.min(chunk.len());
+            trickle_client.write_all(&chunk[..n]).await.unwrap();
+            rem -= n;
+        }
+        trickle_client.flush().await.unwrap();
+        server_task.await.unwrap().unwrap();
+        assert_eq!(
+            shared_budget.available_permits(),
+            total_budget,
+            "all quantized payload permits must be released when handler returns"
         );
     }
 }

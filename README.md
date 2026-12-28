@@ -62,15 +62,15 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for wire framing, HTTP/1.1 contract detai
 Download and verify the self-contained static binary from [GitHub Releases](https://github.com/Stranmor/mcp-stdio-supervisor/releases):
 
 ```bash
-RELEASE_BASE="https://github.com/Stranmor/mcp-stdio-supervisor/releases/download/v0.1.4"
-ARCHIVE="mcp-stdio-supervisor-v0.1.4-x86_64-unknown-linux-musl.tar.gz"
+RELEASE_BASE="https://github.com/Stranmor/mcp-stdio-supervisor/releases/download/v0.1.5"
+ARCHIVE="mcp-stdio-supervisor-v0.1.5-x86_64-unknown-linux-musl.tar.gz"
 curl -fsSLO "${RELEASE_BASE}/${ARCHIVE}"
 curl -fsSLO "${RELEASE_BASE}/SHA256SUMS"
 sha256sum -c SHA256SUMS
 gh attestation verify "${ARCHIVE}" --repo Stranmor/mcp-stdio-supervisor
 gh attestation verify SHA256SUMS --repo Stranmor/mcp-stdio-supervisor
 tar -xzf "${ARCHIVE}"
-./mcp-stdio-supervisor-v0.1.4-x86_64-unknown-linux-musl/mcp-stdio-supervisor --help
+./mcp-stdio-supervisor-v0.1.5-x86_64-unknown-linux-musl/mcp-stdio-supervisor --help
 ```
 
 ### Build & Test from Source

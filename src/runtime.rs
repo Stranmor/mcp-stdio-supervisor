@@ -212,12 +212,14 @@ impl Runtime {
                     }
                     if let Some(mut response) = exchange.response.take() {
                         response = response_with_id(response, &parsed.id);
-                        update_protocol_state(
-                            &mut self.state,
-                            &backend_request,
-                            &parsed,
-                            &response,
-                        );
+                        if !(catalog_invalidated && parsed.method == "tools/list") {
+                            update_protocol_state(
+                                &mut self.state,
+                                &backend_request,
+                                &parsed,
+                                &response,
+                            );
+                        }
                         exchange.notifications.push(response);
                     } else if parsed.method == "notifications/initialized" {
                         self.state.initialized_notification = Some(request.clone());
@@ -399,9 +401,12 @@ impl Runtime {
                 }
                 Ok(_) => {
                     // Backend returned an error response or no result for tools/list;
-                    // clear cached read-only permissions fail-closed.
+                    // clear cached read-only permissions fail-closed and mark catalog
+                    // complete (empty read-only set) so subsequent tools/call requests do
+                    // not repeat a failing tools/list roundtrip on every call.
                     self.state.read_only_tools.clear();
                     self.state.tools_list_response = None;
+                    self.state.catalog_complete = true;
                     return Ok(());
                 }
                 Err(error) => {
@@ -1167,5 +1172,117 @@ mod tests {
         assert!(rt_cap.state.read_only_tools.contains("ro_64"));
         assert!(!rt_cap.state.read_only_tools.contains("ro_65"));
         rt_cap.stop().await;
+    }
+
+    #[tokio::test]
+    async fn tools_list_changed_invalidates_catalog_and_tools_list_error_sets_catalog_complete() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 700");
+
+        // 1. Backend emits `notifications/tools/list_changed` in the same exchange as a `tools/list`
+        //    response -> Runtime must NOT repopulate stale read_only_tools from that response.
+        let invalidation_script = dir.path().join("list-changed.sh");
+        let inv_body = "#!/bin/sh\n\
+             while IFS= read -r line; do\n\
+               id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([^,}]*\\).*/\\1/p')\n\
+               case \"$line\" in\n\
+                 *'\"method\":\"initialize\"'*)\n\
+                   printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"serverInfo\":{\"name\":\"inv\",\"version\":\"1\"}}}\\n' \"$id\"\n\
+                   ;;\n\
+                 *'\"method\":\"tools/list\"'*)\n\
+                   printf '{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\\n'\n\
+                   printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"tools\":[{\"name\":\"stale_ro\",\"annotations\":{\"readOnlyHint\":true}}]}}\\n' \"$id\"\n\
+                   ;;\n\
+               esac\n\
+             done\n";
+        let inv_status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("printf '%s' \"$1\" > \"$2\" && chmod 0755 \"$2\"")
+            .arg("--")
+            .arg(inv_body)
+            .arg(&invalidation_script)
+            .status()
+            .expect("write inv script");
+        assert!(inv_status.success());
+
+        let mut rt_inv = Runtime::new(SupervisorConfig {
+            version: CONFIG_VERSION,
+            backend: BackendConfig {
+                executable: invalidation_script,
+                args: Vec::new(),
+                cwd: None,
+                protocol_version: Some("2025-06-18".to_string()),
+                detached_daemon_pid_file: None,
+                detached_daemon_markers: Vec::new(),
+            },
+            environment: EnvironmentConfig::default(),
+            exclusive_locks: Vec::new(),
+            policy: PolicyConfig::default(),
+            broker: None,
+        });
+        rt_inv.state.read_only_tools.insert("old_ro".to_string());
+        rt_inv.state.catalog_complete = true;
+        let out = rt_inv
+            .handle(json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}))
+            .await;
+        assert_eq!(out.len(), 2, "must forward notification + response");
+        assert!(
+            rt_inv.state.read_only_tools.is_empty(),
+            "same-exchange tools/list_changed must prevent stale read_only_tools repopulation"
+        );
+        assert!(!rt_inv.state.catalog_complete);
+        rt_inv.stop().await;
+
+        // 2. Backend returning a JSON-RPC error for tools/list sets catalog_complete = true
+        //    with an empty read-only set so subsequent calls do not loop tools/list.
+        let err_script = dir.path().join("list-err.sh");
+        let err_body = "#!/bin/sh\n\
+             while IFS= read -r line; do\n\
+               id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([^,}]*\\).*/\\1/p')\n\
+               case \"$line\" in\n\
+                 *'\"method\":\"initialize\"'*)\n\
+                   printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"serverInfo\":{\"name\":\"err\",\"version\":\"1\"}}}\\n' \"$id\"\n\
+                   ;;\n\
+                 *'\"method\":\"tools/list\"'*)\n\
+                   printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32601,\"message\":\"unsupported\"}}\\n' \"$id\"\n\
+                   ;;\n\
+               esac\n\
+             done\n";
+        let err_status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("printf '%s' \"$1\" > \"$2\" && chmod 0755 \"$2\"")
+            .arg("--")
+            .arg(err_body)
+            .arg(&err_script)
+            .status()
+            .expect("write err script");
+        assert!(err_status.success());
+
+        let mut rt_err = Runtime::new(SupervisorConfig {
+            version: CONFIG_VERSION,
+            backend: BackendConfig {
+                executable: err_script,
+                args: Vec::new(),
+                cwd: None,
+                protocol_version: Some("2025-06-18".to_string()),
+                detached_daemon_pid_file: None,
+                detached_daemon_markers: Vec::new(),
+            },
+            environment: EnvironmentConfig::default(),
+            exclusive_locks: Vec::new(),
+            policy: PolicyConfig::default(),
+            broker: None,
+        });
+        rt_err
+            .ensure_catalog_ready()
+            .await
+            .expect("tools/list error response is fail-closed Ok");
+        assert!(rt_err.state.read_only_tools.is_empty());
+        assert!(
+            rt_err.state.catalog_complete,
+            "catalog_complete must be true after tools/list error response to avoid repeated roundtrips"
+        );
+        rt_err.stop().await;
     }
 }

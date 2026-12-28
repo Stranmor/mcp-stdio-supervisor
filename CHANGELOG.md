@@ -4,6 +4,15 @@ All notable changes to `mcp-stdio-supervisor` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and semantic versioning.
 
+## [0.1.5] - 2026-12-28
+
+### Fixed
+
+- **Paginated `tools/list` revocation & `notifications/tools/list_changed` ordering (`src/protocol.rs`, `src/runtime.rs`):** Paginated `tools/list` responses now immediately evict any tool on the returned page whose `readOnlyHint` was revoked and reset `catalog_complete = false` so removed tools trigger full discovery; a `tools/list` response arriving in the same exchange as `notifications/tools/list_changed` no longer repopulates stale permissions; and a backend JSON-RPC error response to `tools/list` marks `catalog_complete = true` with an empty fail-closed read-only set to prevent repeated roundtrips.
+- **64 KiB quantized HTTP body payload permits (`src/http.rs`):** Quantized incremental HTTP body semaphore acquisitions to `64 KiB` steps (matching `read_bounded_line_with_budget`), bounding permit-handle memory to at most 1,024 entries even against 1-byte trickle bodies while preserving zero upfront reservation on stalled `Content-Length` headers.
+- **Broker client invalid-`id` parity & zero-copy SOPS UTF-8 decode (`src/broker.rs`, `src/config.rs`):** Sanitized non-conforming JSON-RPC `id` types (`[]`, `{}`, booleans) to `null` on `-32600` in `run_broker_client` (matching `Runtime::handle` and `BrokerRuntime::handle`), and decoded SOPS output in place via `std::str::from_utf8(&stdout_buf)` without an unzeroized intermediate `Vec<u8>`.
+- **Expanded regression tests (`src/protocol.rs`, `src/runtime.rs`, `src/broker.rs`, `src/http.rs`):** Added coverage for `notifications/tools/list_changed` same-exchange invalidation, paginated `readOnlyHint` revocation, `tools/list` error fail-closed completion, broker client `-32600` `id` sanitization, HTTP bare `\r`, duplicate `Expect`, exact `MAX_HTTP_HEADER_BYTES` boundary, and quantized 1-byte trickle body permits.
+
 ## [0.1.4] - 2026-12-28
 
 ### Fixed

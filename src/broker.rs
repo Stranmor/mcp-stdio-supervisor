@@ -577,15 +577,8 @@ pub async fn run_broker_client(config: SupervisorConfig) -> Result<()> {
         let parsed = match parse_request(&request) {
             Ok(parsed) => parsed,
             Err(error) => {
-                write_json_line(
-                    &mut stdout,
-                    &json_rpc_error_value(
-                        request.get("id").unwrap_or(&Value::Null),
-                        -32_600,
-                        format!("invalid JSON-RPC request: {error}"),
-                    ),
-                )
-                .await?;
+                write_json_line(&mut stdout, &invalid_client_request_error(&request, &error))
+                    .await?;
                 continue;
             }
         };
@@ -1090,4 +1083,45 @@ mod tests {
         );
         broker.stop().await;
     }
+
+    #[test]
+    fn broker_client_invalid_request_error_sanitizes_non_conforming_json_rpc_id_types() {
+        for bad in [
+            json!({"jsonrpc":"2.0","id":[1, 2],"method":"tools/list"}),
+            json!({"jsonrpc":"2.0","id":{"a":1},"method":"tools/list"}),
+            json!({"jsonrpc":"2.0","id":true,"method":"tools/list"}),
+        ] {
+            let err = parse_request(&bad).expect_err("non-conforming id must fail parse_request");
+            let reply = invalid_client_request_error(&bad, &err);
+            assert_eq!(
+                reply.pointer("/error/code").and_then(Value::as_i64),
+                Some(-32_600)
+            );
+            assert_eq!(
+                reply.get("id"),
+                Some(&Value::Null),
+                "invalid JSON-RPC id types must sanitize to null on -32600: {reply}"
+            );
+        }
+
+        let missing_method = json!({"jsonrpc":"2.0","id":"req-9"});
+        let err = parse_request(&missing_method).expect_err("missing method must fail");
+        let reply = invalid_client_request_error(&missing_method, &err);
+        assert_eq!(reply.get("id"), Some(&json!("req-9")));
+    }
+}
+
+fn sanitize_error_id(request: &Value) -> &Value {
+    match request.get("id") {
+        Some(id @ (Value::String(_) | Value::Number(_) | Value::Null)) => id,
+        _ => &Value::Null,
+    }
+}
+
+fn invalid_client_request_error(request: &Value, error: &anyhow::Error) -> Value {
+    json_rpc_error_value(
+        sanitize_error_id(request),
+        -32_600,
+        format!("invalid JSON-RPC request: {error}"),
+    )
 }

@@ -653,9 +653,8 @@ async fn run_bounded_sops(
         source.key,
         source.path.display()
     );
-    let raw_str =
-        Zeroizing::new(String::from_utf8(stdout_buf.to_vec()).context("SOPS output is not UTF-8")?);
-    let value = Zeroizing::new(raw_str.trim().to_string());
+    let raw_str = std::str::from_utf8(&stdout_buf).context("SOPS output is not UTF-8")?;
+    let value = Zeroizing::new(raw_str.trim().to_owned());
     anyhow::ensure!(
         !value.is_empty(),
         "SOPS key {} resolved to an empty value",
