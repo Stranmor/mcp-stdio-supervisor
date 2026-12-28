@@ -496,7 +496,7 @@ async fn direct_stdio_learns_paginated_tools_and_enforces_cold_read_only_deadlin
     let stdout = child.stdout.take().context("supervisor stdout")?;
     let mut client = Client {
         child,
-        stdin,
+        stdin: Some(stdin),
         stdout: BufReader::new(stdout),
     };
 
