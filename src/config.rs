@@ -829,20 +829,17 @@ mod tests {
             .expect("chmod 0755");
 
         let env_cfg = EnvironmentConfig {
-            inherit: Vec::new(),
-            rename_inherit: BTreeMap::new(),
-            static_values: BTreeMap::new(),
-            dotenv: Vec::new(),
             sops: vec![SopsSource {
                 path: secret_file.clone(),
                 key: "API_TOKEN".to_string(),
                 env: "BACKEND_API_TOKEN".to_string(),
             }],
+            ..EnvironmentConfig::default()
         };
         let resolved = resolve_environment_with_sops_bin(&env_cfg, &mock_sops)
             .await
             .expect("FD-backed sops resolution must succeed");
-        let map: BTreeMap<_, _> = resolved.iter().map(|(k, v)| (k, v.to_string())).collect();
+        let map: BTreeMap<_, _> = resolved.0.iter().map(|(k, v)| (k, v.to_string())).collect();
         assert_eq!(
             map.get("BACKEND_API_TOKEN").map(String::as_str),
             Some("super-secret-from-stdin")
