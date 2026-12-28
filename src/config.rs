@@ -553,7 +553,7 @@ mod tests {
 
     #[test]
     fn static_secret_values_are_rejected() {
-        for secret_key in [
+        for rejected_name in [
             "SERVICE_BOT_TOKEN",
             "SERVICE_API_HASH",
             "OPENAI_API_KEY",
@@ -565,8 +565,8 @@ mod tests {
             "AUTH_HASH",
         ] {
             assert!(
-                looks_secret_bearing(secret_key),
-                "expected {secret_key} to be rejected"
+                looks_secret_bearing(rejected_name),
+                "expected {rejected_name} to be rejected"
             );
         }
         for safe_key in ["SERVICE_LOG_LEVEL", "SERVICE_CHAT_ID", "SERVICE_TIMEOUT_MS"] {
