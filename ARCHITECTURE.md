@@ -42,19 +42,19 @@ Two independent request ceilings prevent wedged transports from stalling callers
 Some MCP backends are thin stdio shims that talk to a separate detached background daemon tracked by a PID/lock file. If the detached daemon wedges, killing only the stdio shim leaves the next shim stuck on the same dead daemon. When `backend.detached_daemon_pid_file` is configured and a request times out:
 
 1. The supervisor reads the PID from `detached_daemon_pid_file` (non-symlink regular file `<= 64` bytes, rejecting PID `<= 1` or its own PID).
-2. It reads `/proc/<pid>/stat` (capturing process `starttime` and ignoring zombies) and `/proc/<pid>/cmdline`, verifying that an argv element basename matches one of the configured `backend.detached_daemon_markers` (or, when `detached_daemon_markers` is empty, markers derived from `backend.executable` and path-like `args`).
+2. It reads `/proc/<pid>/stat` (capturing process `starttime` and ignoring zombies) and `/proc/<pid>/cmdline`, verifying that an argv element basename matches one of the configured `backend.detached_daemon_markers` (or, when `detached_daemon_markers` is empty, non-generic markers derived from `backend.executable` and path-like `args`, automatically excluding generic wrappers/interpreters like `sh`, `python3`, `node`, `uv`, and `proxychains4`).
 3. If the cmdline does **not** match, it logs a warning and refuses to signal the PID (preventing accidental termination of an unrelated recycled PID).
-4. If it matches, it sends `SIGTERM`, waits up to `2s`, re-verifies BOTH `/proc/<pid>/stat` `starttime` and `cmdline` against PID reuse, and only then escalates to `SIGKILL` (up to `500ms`) before respawning cleanly.
+4. If it matches, it sends `SIGTERM`, waits up to `2s`, re-verifies BOTH `/proc/<pid>/stat` `starttime` and `cmdline` against PID reuse, and only then escalates to `SIGKILL` (up to `500ms`), reporting a successful recycle only when the target process is verified gone.
 
 ## 5. Hardened Loopback Streamable HTTP Contract
 
 `--daemon --http <addr>` implements a purpose-built, zero-dependency HTTP/1.1 listener over Tokio `TcpListener`:
 
 - **Loopback-only bind:** `validate_http_bind_addr` rejects any non-loopback IP (`!ip.is_loopback()`) before binding.
-- **DNS rebinding & cross-port protection:** Validates both `Host` and `Origin` headers against `127.0.0.1`, `localhost`, or `[::1]` and requires an exact port match when a port is present.
-- **Optional Bearer auth:** `--http-auth-token-file` / `broker.http_auth_token_file` enforces owner-only permissions (`0600`), loads the token into `Zeroizing<String>`, and verifies `Authorization: Bearer <token>` in constant time. Without it, any local process on the loopback interface may access the facade (always enable Bearer auth on multi-user hosts).
+- **DNS rebinding & cross-port protection:** Validates `Host` against `127.0.0.1`, `localhost`, or `[::1]` (matching port when present) and validates `Origin` against exact `http://127.0.0.1:<port>`, `http://localhost:<port>`, or `http://[::1]:<port>` (portless `http://` origins default to port `80` and are rejected on non-80 listeners).
+- **Optional Bearer auth:** `--http-auth-token-file` / `broker.http_auth_token_file` enforces owner-only permissions (`0600`), loads the token into `Zeroizing<String>`, and verifies `Authorization: Bearer <token>` in constant time (fixed in expected token length). Without it, any local process on the loopback interface may access the facade (always enable Bearer auth on multi-user hosts).
 - **Strict framing & DoS bounds:**
-  - Concurrency bounded to `64` in-flight HTTP connections; `10s` header timeout and `30s` body timeout; incremental body reading (capped initial buffer `64 KiB`, never pre-allocating `64 MiB` on untrusted `Content-Length`).
+  - Concurrency bounded to `64` in-flight HTTP connections; `10s` header timeout and `30s` body timeout (`408 Request Timeout`); incremental body reading (capped initial buffer `64 KiB`, never pre-allocating `64 MiB` on untrusted `Content-Length`); `64 MiB` bounded line reads across Unix socket, stdio, and backend stdout.
   - `POST /mcp` requires `Content-Type: application/json`, a single valid `Content-Length` (`<= 64 MiB`), and a single JSON-RPC object (JSON-RPC batches return `400`).
   - Notifications (no `id`) return `202 Accepted` with empty body.
   - `GET /mcp` returns `405 Method Not Allowed` (`allow: POST, DELETE`) so stateless HTTP clients disable background SSE listeners cleanly.
@@ -66,5 +66,5 @@ Some MCP backends are thin stdio shims that talk to a separate detached backgrou
 
 - `environment.clear` defaults to `true`, stripping ambient host environment variables unless explicitly listed in `inherit` or `rename_inherit`.
 - `environment.static` rejects keys whose names indicate secret material (`*_TOKEN`, `*_SECRET`, `*_KEY`, `*_PASSWORD`, `*_HASH`, `*_COOKIE`) so credentials cannot accidentally be committed into JSON configs.
-- `dotenv` and `sops` sources require regular, non-symlink, owner-only (`0600`) files (validated both at config check and immediately before read) and resolve values exclusively into `zeroize::Zeroizing<String>` buffers passed directly to the spawned child process.
+- `dotenv` and `sops` sources require regular, non-symlink, owner-only (`0600`) files (validated both at config check and immediately before read). Resolved values are wrapped in `zeroize::Zeroizing<String>` inside the supervisor before being injected into the spawned child process environment (`std::process::Command::env` copies the map into the child's `execve` block; `dotenvy` parses lines into transient `String`s before wrapping).
 - Unix broker sockets and exclusive lock files are created with restrictive `0600` permissions and protected by `fs2` exclusive file locks.

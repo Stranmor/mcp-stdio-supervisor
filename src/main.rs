@@ -289,6 +289,7 @@ struct BrokerCache {
     initialize_response: Option<Value>,
     initialized_notification: Option<Value>,
     tools_list_response: Option<Value>,
+    read_only_tools: HashSet<String>,
 }
 
 impl BrokerCache {
@@ -299,9 +300,10 @@ impl BrokerCache {
         if state.initialized_notification.is_some() {
             self.initialized_notification = state.initialized_notification.clone();
         }
-        if state.tools_list_response.is_some() {
-            self.tools_list_response = state.tools_list_response.clone();
-        }
+        // Always propagate tool-catalog clears fail-closed so a failed refresh
+        // or timeout recycle never leaves stale pre-restart permissions cached.
+        self.tools_list_response = state.tools_list_response.clone();
+        self.read_only_tools = state.read_only_tools.clone();
     }
 }
 
@@ -386,16 +388,10 @@ impl BackendProcess {
 
         let mut notifications = Vec::new();
         loop {
-            let mut line = String::new();
-            let bytes = self
-                .stdout
-                .read_line(&mut line)
+            let line = read_bounded_line(&mut self.stdout, MAX_BROKER_FRAME_BYTES)
                 .await
-                .context("read supervised MCP backend response")?;
-            anyhow::ensure!(
-                bytes > 0,
-                "supervised MCP backend closed stdout before responding"
-            );
+                .context("read supervised MCP backend response")?
+                .context("supervised MCP backend closed stdout before responding")?;
             let raw = line.trim_end_matches(['\r', '\n']);
             let value: Value =
                 serde_json::from_str(raw).context("backend emitted non-JSON stdout")?;
@@ -538,8 +534,52 @@ impl Runtime {
 
         let max_attempts = if policy.replay_safe { 2 } else { 1 };
         for attempt in 0..max_attempts {
+            if self.backend.is_none() {
+                let replay_bootstrap = parsed.method != "initialize";
+                if let Err(error) = self.start_backend(replay_bootstrap, None).await {
+                    warn!(
+                        attempt,
+                        method = %parsed.method,
+                        tool = parsed.tool_name.as_deref().unwrap_or(""),
+                        replay_safe = policy.replay_safe,
+                        error = %error,
+                        "MCP backend failed to start; preserving client transport"
+                    );
+                    continue;
+                }
+                if attempt > 0 {
+                    // Re-evaluate permissions against the newly bootstrapped
+                    // backend generation before replaying a tools/call.
+                    let refreshed_policy = classify_request(&parsed, &self.state);
+                    if self.config.policy.deny_non_read_only_tools
+                        && parsed.method == "tools/call"
+                        && !refreshed_policy.replay_safe
+                    {
+                        return vec![json_rpc_error_value(
+                            &parsed.id,
+                            SUPERVISOR_POLICY_ERROR,
+                            "After backend restart, the requested tool is no longer advertised as read-only and was blocked.",
+                        )];
+                    }
+                    if !refreshed_policy.replay_safe {
+                        return vec![json_rpc_error_value(
+                            &parsed.id,
+                            SUPERVISOR_BACKEND_ERROR,
+                            "The MCP backend restarted, and the tool is no longer verified as read-only in the new catalog; the request was not replayed.",
+                        )];
+                    }
+                }
+            }
             match self.exchange_once(&backend_request, &parsed, policy).await {
                 Ok(mut exchange) => {
+                    let catalog_invalidated = exchange.notifications.iter().any(|note| {
+                        note.get("method").and_then(Value::as_str)
+                            == Some("notifications/tools/list_changed")
+                    });
+                    if catalog_invalidated {
+                        self.state.read_only_tools.clear();
+                        self.state.tools_list_response = None;
+                    }
                     if let Some(mut response) = exchange.response.take() {
                         response = response_with_id(response, &parsed.id);
                         update_protocol_state(
@@ -715,11 +755,18 @@ impl Runtime {
                     "refreshed replay-safe MCP tool catalog during backend bootstrap"
                 );
             }
-            _ => {
-                // Fail closed on restart/upgrade if the refreshed catalog could not be fetched:
-                // never retain stale pre-restart read-only permissions.
+            Ok(_) => {
+                // Backend returned an error response or no result for tools/list;
+                // clear cached read-only permissions fail-closed.
                 self.state.read_only_tools.clear();
                 self.state.tools_list_response = None;
+            }
+            Err(error) => {
+                // Transport/pipe error during bootstrap means the backend process is unhealthy;
+                // clear stale permissions fail-closed and fail bootstrap so the broken child is stopped.
+                self.state.read_only_tools.clear();
+                self.state.tools_list_response = None;
+                return Err(error).context("refresh tools/list during backend bootstrap");
             }
         }
         Ok(())
@@ -764,13 +811,14 @@ impl Runtime {
 
     fn detached_daemon_markers(&self) -> Vec<String> {
         let mut markers = Vec::new();
-        let mut push_basename = |candidate: &str| {
+        let mut push_basename = |candidate: &str, filter_generic: bool| {
             let trimmed = candidate.trim();
             if trimmed.is_empty() || trimmed.ends_with(".conf") || trimmed.ends_with(".json") {
                 return;
             }
             if let Some(name) = Path::new(trimmed).file_name().and_then(|s| s.to_str())
                 && !name.is_empty()
+                && (!filter_generic || !is_generic_wrapper_or_interpreter(name))
                 && !markers.iter().any(|m| m == name)
             {
                 markers.push(name.to_string());
@@ -779,16 +827,21 @@ impl Runtime {
 
         if !self.config.backend.detached_daemon_markers.is_empty() {
             for marker in &self.config.backend.detached_daemon_markers {
-                push_basename(marker);
+                push_basename(marker, false);
+            }
+            if markers.is_empty() {
+                warn!(
+                    "configured detached_daemon_markers filtered to empty; detached recycling disabled"
+                );
             }
             return markers;
         }
         if let Some(exec) = self.config.backend.executable.to_str() {
-            push_basename(exec);
+            push_basename(exec, true);
         }
         for arg in &self.config.backend.args {
             if arg.contains('/') {
-                push_basename(arg);
+                push_basename(arg, true);
             }
         }
         markers
@@ -831,14 +884,13 @@ impl Runtime {
             pid_file = %pid_file.display(),
             "recycling wedged detached backend daemon after request deadline timeout"
         );
-        let _ = Command::new("kill")
-            .arg("-TERM")
-            .arg(pid.to_string())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
+        let term_ok = send_signal_to_pid(pid, "-TERM").await;
+        if !term_ok {
+            warn!(
+                detached_daemon_pid = pid,
+                "failed to deliver SIGTERM to detached backend daemon"
+            );
+        }
 
         let wait_deadline = Instant::now() + BACKEND_SHUTDOWN_TIMEOUT;
         while Instant::now() < wait_deadline {
@@ -868,14 +920,14 @@ impl Runtime {
                 pid_file = %pid_file.display(),
                 "detached backend daemon survived SIGTERM; escalating to SIGKILL"
             );
-            let _ = Command::new("kill")
-                .arg("-KILL")
-                .arg(pid.to_string())
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
+            let kill_ok = send_signal_to_pid(pid, "-KILL").await;
+            if !kill_ok {
+                warn!(
+                    detached_daemon_pid = pid,
+                    "failed to deliver SIGKILL to detached backend daemon"
+                );
+                return false;
+            }
             let kill_deadline = Instant::now() + Duration::from_millis(500);
             while Instant::now() < kill_deadline {
                 let markers_kill = markers.clone();
@@ -885,10 +937,15 @@ impl Runtime {
                 .await
                 .unwrap_or(false);
                 if !alive {
-                    break;
+                    return true;
                 }
                 sleep(Duration::from_millis(25)).await;
             }
+            warn!(
+                detached_daemon_pid = pid,
+                "detached backend daemon did not exit within SIGKILL grace window"
+            );
+            return false;
         }
         true
     }
@@ -983,6 +1040,8 @@ impl BrokerRuntime {
                     "supervised MCP backend request exceeded deadline; recycling backend"
                 );
                 runtime.stop().await;
+                runtime.state.read_only_tools.clear();
+                runtime.state.tools_list_response = None;
                 let recycled_detached = runtime.recycle_detached_daemon().await;
                 self.cache.write().await.update_from(&runtime.state);
                 let suffix = if recycled_detached {
@@ -1013,15 +1072,15 @@ impl BrokerRuntime {
     }
 
     /// Mirrors `classify_request` for deadline and timeout wording:
-    /// protocol read-only methods and notifications use the fast read-only
-    /// ceiling; `tools/call` is read-only iff the cached catalog explicitly
-    /// marks the tool read-only (`readOnlyHint` or `read_only_hint`); all
-    /// uncatalogued or custom methods fail closed as mutating.
+    /// protocol read-only methods and notifications/initialized use the fast
+    /// read-only ceiling; `tools/call` is read-only iff the cached catalog
+    /// explicitly marks the tool read-only (`readOnlyHint` or `read_only_hint`);
+    /// all uncatalogued or custom methods fail closed as mutating.
     async fn is_mutating_call(&self, request: &Value) -> bool {
         let Some(method) = request.get("method").and_then(Value::as_str) else {
             return true;
         };
-        if method.starts_with("notifications/") || is_always_read_only_method(method) {
+        if method == "notifications/initialized" || is_always_read_only_method(method) {
             return false;
         }
         if method != "tools/call" {
@@ -1032,18 +1091,7 @@ impl BrokerRuntime {
             .and_then(Value::as_str)
             .unwrap_or_default();
         let cache = self.cache.read().await;
-        let read_only = cache
-            .tools_list_response
-            .as_ref()
-            .and_then(|catalog| catalog.pointer("/result/tools"))
-            .and_then(Value::as_array)
-            .and_then(|tools| {
-                tools
-                    .iter()
-                    .find(|tool| tool.get("name").and_then(Value::as_str) == Some(name))
-            })
-            .is_some_and(tool_is_read_only);
-        !read_only
+        !cache.read_only_tools.contains(name)
     }
 
     async fn fast_path(&self, request: &Value) -> Option<Vec<Value>> {
@@ -1234,7 +1282,7 @@ fn validate_config(config: &SupervisorConfig) -> Result<()> {
         validate_private_source(&source.path, "SOPS source")?;
         anyhow::ensure!(!source.key.trim().is_empty(), "SOPS key must not be empty");
         anyhow::ensure!(
-            !source.key.contains(['\n', '\r', '"']),
+            !source.key.contains(['\n', '\r', '"', '\\']),
             "SOPS key contains unsupported characters"
         );
     }
@@ -1449,23 +1497,36 @@ async fn run_direct_stdio(config: SupervisorConfig) -> Result<()> {
     let mut stdin = BufReader::new(tokio::io::stdin());
     let mut stdout = BufWriter::new(tokio::io::stdout());
     let mut runtime = Runtime::new(config);
-    let mut line = String::new();
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("register SIGTERM handler")?;
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .context("register SIGINT handler")?;
 
     loop {
-        line.clear();
-        let bytes = stdin
-            .read_line(&mut line)
-            .await
-            .context("read supervisor stdin")?;
-        if bytes == 0 {
-            runtime.stop().await;
+        let line = tokio::select! {
+            _ = terminate.recv() => {
+                info!("SIGTERM received in direct stdio mode; stopping backend");
+                let _ = timeout(SHUTDOWN_DEADLINE, runtime.stop()).await;
+                return Ok(());
+            }
+            _ = interrupt.recv() => {
+                info!("SIGINT received in direct stdio mode; stopping backend");
+                let _ = timeout(SHUTDOWN_DEADLINE, runtime.stop()).await;
+                return Ok(());
+            }
+            res = read_bounded_line(&mut stdin, MAX_BROKER_FRAME_BYTES) => {
+                res.context("read supervisor stdin")?
+            }
+        };
+        let Some(line) = line else {
+            let _ = timeout(SHUTDOWN_DEADLINE, runtime.stop()).await;
             return Ok(());
-        }
+        };
         let raw = line.trim_end_matches(['\r', '\n']);
         if raw.trim().is_empty() {
             continue;
         }
-        let request = match serde_json::from_str(raw) {
+        let request: Value = match serde_json::from_str(raw) {
             Ok(request) => request,
             Err(error) => {
                 write_json_line(
@@ -1480,7 +1541,52 @@ async fn run_direct_stdio(config: SupervisorConfig) -> Result<()> {
                 continue;
             }
         };
-        for message in runtime.handle(request).await {
+        let request_id = request.get("id").cloned().unwrap_or(Value::Null);
+        let parsed = parse_request(&request).ok();
+        let mutating = parsed
+            .as_ref()
+            .is_none_or(|p| !classify_request(p, &runtime.state).replay_safe);
+        let deadline = Duration::from_secs(if mutating {
+            request_deadline_secs()
+        } else {
+            read_only_request_deadline_secs()
+        });
+        let messages = match timeout(deadline, runtime.handle(request)).await {
+            Ok(messages) => messages,
+            Err(_) => {
+                warn!(
+                    mutating,
+                    deadline_seconds = deadline.as_secs(),
+                    "direct stdio MCP backend request exceeded deadline; recycling backend"
+                );
+                runtime.stop().await;
+                runtime.state.read_only_tools.clear();
+                runtime.state.tools_list_response = None;
+                let recycled_detached = runtime.recycle_detached_daemon().await;
+                let suffix = if recycled_detached {
+                    "and the detached backend daemon were restarted"
+                } else {
+                    "was restarted"
+                };
+                let message = if mutating {
+                    format!(
+                        "supervised MCP backend did not answer within {}s. The operation outcome is unknown: the effect may already be applied, so inspect canonical state before retrying. The abandoned request was not replayed and the backend {suffix}.",
+                        deadline.as_secs()
+                    )
+                } else {
+                    format!(
+                        "supervised MCP backend did not answer within {}s; the read was abandoned and the backend {suffix}",
+                        deadline.as_secs()
+                    )
+                };
+                vec![json_rpc_error_value(
+                    &request_id,
+                    SUPERVISOR_BACKEND_ERROR,
+                    message,
+                )]
+            }
+        };
+        for message in messages {
             write_json_line(&mut stdout, &message).await?;
         }
     }
@@ -1658,6 +1764,7 @@ enum HttpStatus {
     Forbidden,
     NotFound,
     MethodNotAllowed,
+    RequestTimeout,
     LengthRequired,
     PayloadTooLarge,
     HttpVersionNotSupported,
@@ -1674,6 +1781,7 @@ impl HttpStatus {
             Self::Forbidden => 403,
             Self::NotFound => 404,
             Self::MethodNotAllowed => 405,
+            Self::RequestTimeout => 408,
             Self::LengthRequired => 411,
             Self::PayloadTooLarge => 413,
             Self::HttpVersionNotSupported => 505,
@@ -1690,6 +1798,7 @@ impl HttpStatus {
             Self::Forbidden => "Forbidden",
             Self::NotFound => "Not Found",
             Self::MethodNotAllowed => "Method Not Allowed",
+            Self::RequestTimeout => "Request Timeout",
             Self::LengthRequired => "Length Required",
             Self::PayloadTooLarge => "Payload Too Large",
             Self::HttpVersionNotSupported => "HTTP Version Not Supported",
@@ -1783,8 +1892,8 @@ fn validate_http_host(host: Option<&str>, bound_port: u16) -> std::result::Resul
 
 /// Rejects cross-origin browser requests (`Origin` header present and not a
 /// strict loopback `http://127.0.0.1[:bound_port]`, `http://localhost[:bound_port]`,
-/// or `http://[::1][:bound_port]` origin; `Origin: null` and mismatched ports
-/// are also rejected).
+/// or `http://[::1][:bound_port]` origin; `Origin: null` and mismatched ports,
+/// including implicit default port 80 on non-80 listeners, are rejected).
 fn validate_http_origin(
     origin: Option<&str>,
     bound_port: u16,
@@ -1808,23 +1917,26 @@ fn validate_http_origin(
     let Some((_host, port)) = parse_loopback_host_port(authority) else {
         return Err(HttpStatus::Forbidden);
     };
-    if let Some(port) = port
-        && port != bound_port
-    {
+    let effective_port = port.unwrap_or(80);
+    if effective_port != bound_port {
         return Err(HttpStatus::Forbidden);
     }
     Ok(())
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut diff = a.len() ^ b.len();
-    let max_len = a.len().max(b.len());
-    for idx in 0..max_len {
-        let ab = *a.get(idx).unwrap_or(&0);
-        let bb = *b.get(idx).unwrap_or(&0);
-        diff |= usize::from(ab ^ bb);
+/// Constant-time comparison in `expected.len()` so timing never depends on the
+/// attacker-supplied `candidate` length or content.
+fn constant_time_eq(candidate: &[u8], expected: &[u8]) -> bool {
+    let mut diff = candidate.len() ^ expected.len();
+    for (idx, &eb) in expected.iter().enumerate() {
+        let cb = if idx < candidate.len() {
+            candidate[idx]
+        } else {
+            0
+        };
+        diff |= usize::from(cb ^ eb);
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 fn validate_bearer_authorization(
@@ -1873,7 +1985,7 @@ async fn handle_http_connection(
             return Ok(());
         }
         Err(_) => {
-            write_http_response(&mut writer, HttpStatus::BadRequest, None).await?;
+            write_http_response(&mut writer, HttpStatus::RequestTimeout, None).await?;
             return Ok(());
         }
     };
@@ -1940,9 +2052,16 @@ async fn handle_http_connection(
             .read_to_end(&mut body),
     )
     .await;
-    if !matches!(read_res, Ok(Ok(_))) || body.len() != content_length {
-        write_http_response(&mut writer, HttpStatus::BadRequest, None).await?;
-        return Ok(());
+    match read_res {
+        Ok(Ok(_)) if body.len() == content_length => {}
+        Err(_) => {
+            write_http_response(&mut writer, HttpStatus::RequestTimeout, None).await?;
+            return Ok(());
+        }
+        _ => {
+            write_http_response(&mut writer, HttpStatus::BadRequest, None).await?;
+            return Ok(());
+        }
     }
     let request: Value = match serde_json::from_slice(&body) {
         Ok(request) => request,
@@ -2166,17 +2285,14 @@ async fn run_broker_client(config: SupervisorConfig) -> Result<()> {
     let mut stdin = BufReader::new(tokio::io::stdin());
     let mut stdout = BufWriter::new(tokio::io::stdout());
     let mut state = ProtocolState::default();
-    let mut line = String::new();
 
     loop {
-        line.clear();
-        let bytes = stdin
-            .read_line(&mut line)
+        let Some(line) = read_bounded_line(&mut stdin, MAX_BROKER_FRAME_BYTES)
             .await
-            .context("read broker-client stdin")?;
-        if bytes == 0 {
+            .context("read broker-client stdin")?
+        else {
             return Ok(());
-        }
+        };
         let raw = line.trim_end_matches(['\r', '\n']);
         if raw.trim().is_empty() {
             continue;
@@ -2212,15 +2328,22 @@ async fn run_broker_client(config: SupervisorConfig) -> Result<()> {
             }
         };
         let policy = classify_request(&parsed, &state);
+        // Never replay a tools/call across a daemon disconnect/restart using
+        // stale gen-1 client permissions: only always-read-only protocol methods
+        // retry across broker reconnects, and a disconnect clears local cache.
+        let reconnect_replay_safe = policy.replay_safe
+            && (parsed.method != "tools/call" || is_always_read_only_method(&parsed.method));
         let envelope = BrokerRequest {
             version: BROKER_PROTOCOL_VERSION,
             bootstrap: state.bootstrap(),
             request: request.clone(),
         };
 
-        let response = match broker_roundtrip(&broker, &envelope, policy.replay_safe).await {
+        let response = match broker_roundtrip(&broker, &envelope, reconnect_replay_safe).await {
             Ok(response) => response,
             Err(error) => {
+                state.read_only_tools.clear();
+                state.tools_list_response = None;
                 warn!(
                     method = %parsed.method,
                     tool = parsed.tool_name.as_deref().unwrap_or(""),
@@ -2229,7 +2352,7 @@ async fn run_broker_client(config: SupervisorConfig) -> Result<()> {
                     "shared MCP broker unavailable; preserving client stdio"
                 );
                 if policy.expects_response {
-                    let message = if policy.replay_safe {
+                    let message = if reconnect_replay_safe {
                         "The shared MCP broker was unavailable after bounded reconnect attempts. The stdio transport remains active; retry the same read-only request."
                     } else {
                         "The shared MCP broker connection ended before a receipt. The operation outcome is unknown and was not replayed. Inspect canonical state before retrying; the stdio transport remains active."
@@ -2248,6 +2371,14 @@ async fn run_broker_client(config: SupervisorConfig) -> Result<()> {
             "broker returned an incompatible protocol version"
         );
 
+        let catalog_invalidated = response.messages.iter().any(|message| {
+            message.get("method").and_then(Value::as_str)
+                == Some("notifications/tools/list_changed")
+        });
+        if catalog_invalidated {
+            state.read_only_tools.clear();
+            state.tools_list_response = None;
+        }
         let matching_response = response
             .messages
             .iter()
@@ -2397,6 +2528,47 @@ fn tool_is_read_only(tool: &Value) -> bool {
         .or_else(|| tool.pointer("/annotations/read_only_hint"))
         .and_then(Value::as_bool)
         == Some(true)
+}
+
+fn is_generic_wrapper_or_interpreter(name: &str) -> bool {
+    matches!(
+        name,
+        "sh" | "bash"
+            | "dash"
+            | "zsh"
+            | "env"
+            | "python"
+            | "python3"
+            | "node"
+            | "bun"
+            | "deno"
+            | "uv"
+            | "npx"
+            | "proxychains4"
+            | "timeout"
+            | "nice"
+            | "nohup"
+            | "stdbuf"
+    )
+}
+
+async fn send_signal_to_pid(pid: u32, signal: &str) -> bool {
+    let kill_bin = if Path::new("/bin/kill").is_file() {
+        "/bin/kill"
+    } else if Path::new("/usr/bin/kill").is_file() {
+        "/usr/bin/kill"
+    } else {
+        "kill"
+    };
+    Command::new(kill_bin)
+        .arg(signal)
+        .arg(pid.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .is_ok_and(|status| status.success())
 }
 
 fn read_bounded_pid_file(path: &Path) -> Option<u32> {
@@ -2918,23 +3090,35 @@ mod tests {
     fn http_origin_guard_rejects_external_null_and_cross_port_origins() {
         assert_eq!(validate_http_origin(None, 9723), Ok(()));
         for ok_origin in [
-            "http://127.0.0.1",
             "http://127.0.0.1:9723",
-            "http://localhost",
+            "http://localhost:9723",
             "http://LOCALHOST:9723",
-            "http://[::1]",
             "http://[::1]:9723",
         ] {
             assert_eq!(
                 validate_http_origin(Some(ok_origin), 9723),
                 Ok(()),
-                "expected loopback Origin {ok_origin} to be accepted"
+                "expected loopback Origin {ok_origin} to be accepted on bound_port=9723"
+            );
+        }
+        // Implicit default port 80 is accepted ONLY when bound_port == 80.
+        for port80_origin in ["http://127.0.0.1", "http://localhost", "http://[::1]"] {
+            assert_eq!(
+                validate_http_origin(Some(port80_origin), 80),
+                Ok(()),
+                "expected portless Origin {port80_origin} to match bound_port=80"
+            );
+            assert_eq!(
+                validate_http_origin(Some(port80_origin), 9723),
+                Err(HttpStatus::Forbidden),
+                "portless Origin {port80_origin} (implicit :80) must be rejected on bound_port=9723"
             );
         }
         for bad_origin in [
             "",
             "null",
             "http://localhost:3000",
+            "http://127.0.0.1:80",
             "http://127.0.0.1:9724",
             "https://evil.example",
             "http://evil.example",
@@ -2951,6 +3135,106 @@ mod tests {
                 validate_http_origin(Some(bad_origin), 9723),
                 Err(HttpStatus::Forbidden),
                 "expected Origin {bad_origin:?} to be rejected with 403"
+            );
+        }
+    }
+
+    #[test]
+    fn broker_cache_clears_stale_tools_list_when_state_resets_fail_closed() {
+        let mut cache = BrokerCache::default();
+        let mut state = ProtocolState::default();
+        let catalog = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "tools": [
+                    { "name": "health", "annotations": { "readOnlyHint": true } }
+                ]
+            }
+        });
+        state.read_only_tools = read_only_tools(&catalog);
+        state.tools_list_response = Some(catalog);
+        cache.update_from(&state);
+        assert!(cache.tools_list_response.is_some());
+        assert!(cache.read_only_tools.contains("health"));
+
+        // Simulate failed bootstrap refresh or timeout recycle clearing state fail-closed.
+        state.read_only_tools.clear();
+        state.tools_list_response = None;
+        cache.update_from(&state);
+        assert!(
+            cache.tools_list_response.is_none(),
+            "BrokerCache must clear stale tools_list_response when ProtocolState resets"
+        );
+        assert!(
+            cache.read_only_tools.is_empty(),
+            "BrokerCache must clear stale read_only_tools when ProtocolState resets"
+        );
+    }
+
+    #[test]
+    fn derived_detached_daemon_markers_exclude_generic_interpreters_and_wrappers() {
+        let wrapped = Runtime::new(SupervisorConfig {
+            version: CONFIG_VERSION,
+            backend: BackendConfig {
+                executable: PathBuf::from("/usr/bin/proxychains4"),
+                args: vec![
+                    "-q".into(),
+                    "/usr/bin/python3".into(),
+                    "/opt/mcp-servers/my-mcp-shim.py".into(),
+                ],
+                cwd: None,
+                protocol_version: None,
+                detached_daemon_pid_file: Some(PathBuf::from("/run/user/1000/my-mcp/daemon.lock")),
+                detached_daemon_markers: Vec::new(),
+            },
+            environment: EnvironmentConfig::default(),
+            exclusive_locks: Vec::new(),
+            policy: PolicyConfig::default(),
+            broker: None,
+        });
+        assert_eq!(
+            wrapped.detached_daemon_markers(),
+            vec!["my-mcp-shim.py".to_string()],
+            "generic wrappers/interpreters must never be derived as detached daemon markers"
+        );
+    }
+
+    #[test]
+    fn sops_key_validation_rejects_backslash_quote_and_newlines() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exec_path = dir.path().join("backend-bin");
+        std::fs::write(&exec_path, "#!/bin/sh\n").unwrap();
+        let sops_path = dir.path().join("secrets.yaml");
+        std::fs::write(&sops_path, "token: dummy\n").unwrap();
+        std::fs::set_permissions(&sops_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        for bad_key in ["foo\\bar", "foo\"bar", "foo\nbar", "foo\rbar", "   "] {
+            let cfg = SupervisorConfig {
+                version: CONFIG_VERSION,
+                backend: BackendConfig {
+                    executable: exec_path.clone(),
+                    args: Vec::new(),
+                    cwd: None,
+                    protocol_version: None,
+                    detached_daemon_pid_file: None,
+                    detached_daemon_markers: Vec::new(),
+                },
+                environment: EnvironmentConfig {
+                    sops: vec![SopsSource {
+                        env: "API_TOKEN".into(),
+                        path: sops_path.clone(),
+                        key: bad_key.into(),
+                    }],
+                    ..EnvironmentConfig::default()
+                },
+                exclusive_locks: Vec::new(),
+                policy: PolicyConfig::default(),
+                broker: None,
+            };
+            assert!(
+                validate_config(&cfg).is_err(),
+                "SOPS key {bad_key:?} must be rejected"
             );
         }
     }

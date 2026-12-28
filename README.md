@@ -25,11 +25,11 @@ Most MCP servers speak JSON-RPC over `stdio` and assume a single long-lived pare
 - **Dual-deadline recycling + PID-verified detached daemon recovery:** Fast ceiling for read-only calls (default `45s`, configurable via `MCP_SUPERVISOR_READ_ONLY_DEADLINE_SECS`) vs. mutating ceiling (default `240s`, `MCP_SUPERVISOR_REQUEST_DEADLINE_SECS`). Optional `detached_daemon_pid_file` lets the supervisor recycle a wedged detached backend daemon **only after verifying `/proc/<pid>/cmdline`** against configured executable markers so a recycled OS PID is never signalled.
 - **Hardened loopback-only Streamable HTTP (`POST /mcp`):** `--daemon --http 127.0.0.1:<port>` exposes the same shared backend over stateless HTTP/1.1 with:
   - Fail-closed loopback-only bind validation (`127.0.0.0/8` or `::1` only).
-  - Strict `Host` and `Origin` header validation against DNS rebinding and cross-port loopback requests (`127.0.0.1`, `localhost`, `[::1]` with matching port).
-  - Optional `0600` static Bearer token file (`--http-auth-token-file` or `broker.http_auth_token_file`) with constant-time comparison. **Security note:** without `--http-auth-token-file`, any local process on the loopback interface can invoke tools; on multi-user hosts always enable Bearer auth.
-  - Strict HTTP/1.1 parser with bounded concurrency (`64`), header/body read timeouts (`10s`/`30s`), streaming bounded reads (no upfront 64 MiB allocation), and rejection of `Transfer-Encoding: chunked`, duplicate/non-numeric `Content-Length`, batches, malformed headers, and frames over `64 MiB`.
-- **In-memory secret resolution (`zeroize`):** Supports clean environment isolation (`clear: true`), explicit env inheritance, owner-only (`0600`) `dotenv` keys, and `sops` decryption into `zeroize::Zeroizing<String>` buffers—rejecting secret-looking keys (`*_TOKEN`, `*_SECRET`, `*_KEY`, `*_PASSWORD`, `*_HASH`, `*_COOKIE`) placed in static JSON config.
-- **Bounded graceful shutdown:** `SIGTERM`/`SIGINT` enforces a hard 5-second shutdown deadline and reaps abandoned child processes cleanly so service managers never hang in `stop-sigterm`.
+  - Strict `Host` and `Origin` header validation against DNS rebinding and cross-port loopback requests (`127.0.0.1`, `localhost`, `[::1]` with exact port match; portless `http://` origins default to port `80` and are rejected on non-80 listeners).
+  - Optional `0600` static Bearer token file (`--http-auth-token-file` or `broker.http_auth_token_file`) with constant-time comparison (fixed in expected token length). **Security note:** without `--http-auth-token-file`, any local process on the loopback interface can invoke tools; on multi-user hosts always enable Bearer auth.
+  - Strict HTTP/1.1 parser with bounded concurrency (`64`), header/body read timeouts (`10s`/`30s`, returning `408 Request Timeout`), streaming bounded reads (no upfront 64 MiB allocation), and `64 MiB` frame caps across HTTP, Unix broker, stdio, and backend stdout—rejecting `Transfer-Encoding: chunked`, duplicate/non-numeric `Content-Length`, batches, and malformed headers.
+- **Secret isolation (`zeroize`):** Supports clean environment isolation (`clear: true`), explicit env inheritance, owner-only (`0600`) `dotenv` keys, and `sops` decryption held in `zeroize::Zeroizing<String>` buffers inside the supervisor before child spawn—rejecting secret-looking keys (`*_TOKEN`, `*_SECRET`, `*_KEY`, `*_PASSWORD`, `*_HASH`, `*_COOKIE`) placed in static JSON config.
+- **Bounded graceful shutdown:** `SIGTERM`/`SIGINT` enforces a hard 5-second shutdown deadline in both direct stdio and `--daemon` modes, reaping abandoned child processes cleanly so service managers never hang in `stop-sigterm`.
 
 ## Architecture Overview
 
@@ -54,7 +54,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for wire framing, HTTP/1.1 contract detai
 
 ### Build & Test
 
-Requires Rust `1.88+` (Edition 2024) on Linux/Unix.
+Requires Rust `1.88+` (Edition 2024) on **Linux** (detached-daemon recycling inspects `/proc/<pid>/{stat,cmdline}`).
 
 ```bash
 cargo test --locked
@@ -62,6 +62,8 @@ cargo build --release
 ```
 
 ### Configuration (`supervisor.json`)
+
+> **Permissions & binary requirements:** `supervisor.json`, `dotenv`/`sops` files, and `--http-auth-token-file` must be regular non-symlink files with mode `0600` (`chmod 600 supervisor.json`); the broker socket parent directory must have mode `0700` (`chmod 700 /run/user/1000/my-mcp`); and `backend.executable` must be an absolute non-symlink regular file (use `readlink -f` if your binary is symlinked).
 
 ```json
 {
