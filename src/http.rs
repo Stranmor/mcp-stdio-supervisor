@@ -1,0 +1,864 @@
+//! Hardened loopback-only HTTP/1.1 Streamable MCP facade (`POST /mcp`).
+
+use std::error::Error;
+use std::fmt::{Display, Formatter};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use serde_json::Value;
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+use zeroize::Zeroizing;
+
+use crate::broker::BrokerRuntime;
+use crate::protocol::{
+    ClientBootstrap, MAX_BROKER_FRAME_BYTES, SUPERVISOR_BACKEND_ERROR, json_rpc_error_value,
+    parse_request,
+};
+
+/// Maximum HTTP/1.1 request-line + header block size (64 KiB).
+pub const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+
+/// Maximum HTTP/1.1 request body size (64 MiB).
+pub const MAX_HTTP_BODY_BYTES: usize = MAX_BROKER_FRAME_BYTES;
+
+/// Maximum concurrent in-flight HTTP connections accepted by the daemon.
+pub const MAX_CONCURRENT_HTTP_CONNECTIONS: usize = 64;
+
+/// Deadline for reading HTTP/1.1 request headers before returning `408 Request Timeout`.
+pub const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Deadline for reading the declared HTTP/1.1 request body before returning `408 Request Timeout`.
+pub const HTTP_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Returned when `--http` attempts to bind a non-loopback address.
+#[derive(Debug)]
+pub enum HttpBindError {
+    NonLoopback(SocketAddr),
+}
+
+impl Display for HttpBindError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NonLoopback(address) => write!(
+                formatter,
+                "HTTP bind address must be loopback (127.0.0.0/8 or ::1), got {address}"
+            ),
+        }
+    }
+}
+
+impl Error for HttpBindError {}
+
+/// Ensures the HTTP listener binds strictly to loopback (`127.0.0.0/8` or `::1`).
+pub fn validate_http_bind_addr(address: SocketAddr) -> std::result::Result<(), HttpBindError> {
+    if address.ip().is_loopback() {
+        Ok(())
+    } else {
+        Err(HttpBindError::NonLoopback(address))
+    }
+}
+
+/// Subset of HTTP/1.1 status codes emitted by the Streamable HTTP facade.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpStatus {
+    Ok,
+    Accepted,
+    NoContent,
+    BadRequest,
+    Unauthorized,
+    Forbidden,
+    NotFound,
+    MethodNotAllowed,
+    RequestTimeout,
+    LengthRequired,
+    PayloadTooLarge,
+    HttpVersionNotSupported,
+}
+
+impl HttpStatus {
+    pub fn code(self) -> u16 {
+        match self {
+            Self::Ok => 200,
+            Self::Accepted => 202,
+            Self::NoContent => 204,
+            Self::BadRequest => 400,
+            Self::Unauthorized => 401,
+            Self::Forbidden => 403,
+            Self::NotFound => 404,
+            Self::MethodNotAllowed => 405,
+            Self::RequestTimeout => 408,
+            Self::LengthRequired => 411,
+            Self::PayloadTooLarge => 413,
+            Self::HttpVersionNotSupported => 505,
+        }
+    }
+
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Ok => "OK",
+            Self::Accepted => "Accepted",
+            Self::NoContent => "No Content",
+            Self::BadRequest => "Bad Request",
+            Self::Unauthorized => "Unauthorized",
+            Self::Forbidden => "Forbidden",
+            Self::NotFound => "Not Found",
+            Self::MethodNotAllowed => "Method Not Allowed",
+            Self::RequestTimeout => "Request Timeout",
+            Self::LengthRequired => "Length Required",
+            Self::PayloadTooLarge => "Payload Too Large",
+            Self::HttpVersionNotSupported => "HTTP Version Not Supported",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HttpMethod {
+    Post,
+    Get,
+    Delete,
+}
+
+pub(crate) struct HttpRequestHead {
+    pub method: HttpMethod,
+    pub target: String,
+    pub host: Option<String>,
+    pub origin: Option<String>,
+    pub authorization: Option<String>,
+    pub content_length: Option<usize>,
+    pub chunked: bool,
+    pub content_type: Option<String>,
+}
+
+fn parse_loopback_host_port(raw: &str) -> Option<(&str, Option<u16>)> {
+    if raw.is_empty()
+        || !raw.bytes().all(|b| (0x21..=0x7E).contains(&b))
+        || raw.contains(['@', '/', '?', '#'])
+    {
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix('[') {
+        let (addr, after) = rest.split_once(']')?;
+        if addr != "::1" {
+            return None;
+        }
+        if after.is_empty() {
+            return Some(("[::1]", None));
+        }
+        let port_str = after.strip_prefix(':')?;
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok()?;
+        if port == 0 {
+            return None;
+        }
+        return Some(("[::1]", Some(port)));
+    }
+    let (host, port) = match raw.split_once(':') {
+        Some((host, port_str)) => {
+            if port_str.is_empty()
+                || port_str.contains(':')
+                || !port_str.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let port = port_str.parse::<u16>().ok()?;
+            if port == 0 {
+                return None;
+            }
+            (host, Some(port))
+        }
+        None => (raw, None),
+    };
+    if host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") {
+        Some((host, port))
+    } else {
+        None
+    }
+}
+
+/// Rejects DNS-rebinding attacks by requiring an HTTP/1.1 `Host` header whose
+/// host is strictly loopback (`127.0.0.1`, `localhost`, or `[::1]`) and whose
+/// optional port matches the actual bound listener port.
+pub fn validate_http_host(
+    host: Option<&str>,
+    bound_port: u16,
+) -> std::result::Result<(), HttpStatus> {
+    let Some(raw) = host else {
+        return Err(HttpStatus::BadRequest);
+    };
+    let Some((_host, port)) = parse_loopback_host_port(raw) else {
+        return Err(HttpStatus::Forbidden);
+    };
+    if let Some(port) = port
+        && port != bound_port
+    {
+        return Err(HttpStatus::Forbidden);
+    }
+    Ok(())
+}
+
+/// Rejects cross-origin browser requests (`Origin` header present and not a
+/// strict loopback `http://127.0.0.1[:bound_port]`, `http://localhost[:bound_port]`,
+/// or `http://[::1][:bound_port]` origin; `Origin: null` and mismatched ports,
+/// including implicit default port 80 on non-80 listeners, are rejected).
+pub fn validate_http_origin(
+    origin: Option<&str>,
+    bound_port: u16,
+) -> std::result::Result<(), HttpStatus> {
+    let Some(raw) = origin else {
+        return Ok(());
+    };
+    if raw.len() < 8
+        || !raw.bytes().all(|b| (0x21..=0x7E).contains(&b))
+        || raw.contains(['@', '?', '#'])
+    {
+        return Err(HttpStatus::Forbidden);
+    }
+    if !raw.as_bytes()[..7].eq_ignore_ascii_case(b"http://") {
+        return Err(HttpStatus::Forbidden);
+    }
+    let authority = &raw[7..];
+    if authority.contains('/') {
+        return Err(HttpStatus::Forbidden);
+    }
+    let Some((_host, port)) = parse_loopback_host_port(authority) else {
+        return Err(HttpStatus::Forbidden);
+    };
+    let effective_port = port.unwrap_or(80);
+    if effective_port != bound_port {
+        return Err(HttpStatus::Forbidden);
+    }
+    Ok(())
+}
+
+/// Constant-time comparison in `expected.len()` so timing never depends on the
+/// attacker-supplied `candidate` length or content.
+pub fn constant_time_eq(candidate: &[u8], expected: &[u8]) -> bool {
+    let mut diff = candidate.len() ^ expected.len();
+    for (idx, &eb) in expected.iter().enumerate() {
+        let cb = if idx < candidate.len() {
+            candidate[idx]
+        } else {
+            0
+        };
+        diff |= usize::from(cb ^ eb);
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// Validates an HTTP `Authorization: Bearer <token>` header in constant time.
+pub fn validate_bearer_authorization(
+    auth_header: Option<&str>,
+    expected_token: &str,
+) -> std::result::Result<(), HttpStatus> {
+    let Some(raw) = auth_header else {
+        return Err(HttpStatus::Unauthorized);
+    };
+    let Some((scheme, token)) = raw.split_once(' ') else {
+        return Err(HttpStatus::Unauthorized);
+    };
+    if !scheme.eq_ignore_ascii_case("bearer")
+        || token.is_empty()
+        || !token.bytes().all(|b| (0x21..=0x7E).contains(&b))
+    {
+        return Err(HttpStatus::Unauthorized);
+    }
+    if constant_time_eq(token.as_bytes(), expected_token.as_bytes()) {
+        Ok(())
+    } else {
+        Err(HttpStatus::Unauthorized)
+    }
+}
+
+pub(crate) async fn handle_http_connection(
+    stream: TcpStream,
+    peer: SocketAddr,
+    bound_port: u16,
+    runtime: Arc<BrokerRuntime>,
+    http_auth_token: Option<Arc<Zeroizing<String>>>,
+) -> Result<()> {
+    anyhow::ensure!(peer.ip().is_loopback(), "HTTP client is not loopback");
+    let (read_half, write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let mut writer = BufWriter::new(write_half);
+    let result = handle_http_connection_inner(
+        &mut reader,
+        &mut writer,
+        bound_port,
+        runtime,
+        http_auth_token,
+    )
+    .await;
+    // RFC 9112 §9.6 half-close + bounded lingering drain so unread request bytes
+    // on early 4xx responses do not trigger a kernel TCP RST before the peer reads
+    // the HTTP response.
+    let _ = writer.shutdown().await;
+    let mut drain_buf = [0_u8; 1024];
+    let _ = timeout(Duration::from_millis(50), async {
+        let mut drained = 0_usize;
+        while drained < 4096 {
+            match reader.read(&mut drain_buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => drained += n,
+            }
+        }
+    })
+    .await;
+    result
+}
+
+async fn handle_http_connection_inner<R, W>(
+    mut reader: &mut BufReader<R>,
+    writer: &mut BufWriter<W>,
+    bound_port: u16,
+    runtime: Arc<BrokerRuntime>,
+    http_auth_token: Option<Arc<Zeroizing<String>>>,
+) -> Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let head = match timeout(HTTP_HEADER_READ_TIMEOUT, read_http_request_head(reader)).await {
+        Ok(Ok(head)) => head,
+        Ok(Err(status)) => {
+            write_http_response(writer, status, None).await?;
+            return Ok(());
+        }
+        Err(_) => {
+            write_http_response(writer, HttpStatus::RequestTimeout, None).await?;
+            return Ok(());
+        }
+    };
+    if let Err(status) = validate_http_host(head.host.as_deref(), bound_port) {
+        write_http_response(writer, status, None).await?;
+        return Ok(());
+    }
+    if let Err(status) = validate_http_origin(head.origin.as_deref(), bound_port) {
+        write_http_response(writer, status, None).await?;
+        return Ok(());
+    }
+    if let Some(expected_token) = &http_auth_token
+        && let Err(status) =
+            validate_bearer_authorization(head.authorization.as_deref(), expected_token.as_str())
+    {
+        write_http_response(writer, status, None).await?;
+        return Ok(());
+    }
+    if head.target != "/mcp" {
+        write_http_response(writer, HttpStatus::NotFound, None).await?;
+        return Ok(());
+    }
+    match head.method {
+        HttpMethod::Get => {
+            write_http_response(writer, HttpStatus::MethodNotAllowed, None).await?;
+            return Ok(());
+        }
+        HttpMethod::Delete => {
+            write_http_response(writer, HttpStatus::NoContent, None).await?;
+            return Ok(());
+        }
+        HttpMethod::Post => {}
+    }
+    if head.chunked {
+        write_http_response(writer, HttpStatus::BadRequest, None).await?;
+        return Ok(());
+    }
+    let Some(content_length) = head.content_length else {
+        write_http_response(writer, HttpStatus::LengthRequired, None).await?;
+        return Ok(());
+    };
+    if content_length > MAX_HTTP_BODY_BYTES {
+        write_http_response(writer, HttpStatus::PayloadTooLarge, None).await?;
+        return Ok(());
+    }
+    if !head
+        .content_type
+        .as_deref()
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .eq_ignore_ascii_case("application/json")
+    {
+        write_http_response(writer, HttpStatus::BadRequest, None).await?;
+        return Ok(());
+    }
+    let mut body = Vec::with_capacity(content_length.min(64 * 1024));
+    let read_res = timeout(
+        HTTP_BODY_READ_TIMEOUT,
+        (&mut reader)
+            .take(content_length as u64)
+            .read_to_end(&mut body),
+    )
+    .await;
+    match read_res {
+        Ok(Ok(_)) if body.len() == content_length => {}
+        Err(_) => {
+            write_http_response(writer, HttpStatus::RequestTimeout, None).await?;
+            return Ok(());
+        }
+        _ => {
+            write_http_response(writer, HttpStatus::BadRequest, None).await?;
+            return Ok(());
+        }
+    }
+    let request: Value = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(_) => {
+            write_http_response(writer, HttpStatus::BadRequest, None).await?;
+            return Ok(());
+        }
+    };
+    let parsed = match parse_request(&request) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            write_http_response(writer, HttpStatus::BadRequest, None).await?;
+            return Ok(());
+        }
+    };
+    if request.get("id").is_none() || parsed.method.starts_with("notifications/") {
+        let _ = runtime.handle(&ClientBootstrap::default(), request).await;
+        write_http_response(writer, HttpStatus::Accepted, None).await?;
+        return Ok(());
+    }
+    let messages = runtime.handle(&ClientBootstrap::default(), request).await;
+    let response = messages
+        .iter()
+        .find(|message| message.get("id") == Some(&parsed.id))
+        .or(messages.first())
+        .cloned()
+        .unwrap_or_else(|| {
+            json_rpc_error_value(
+                &parsed.id,
+                SUPERVISOR_BACKEND_ERROR,
+                "The shared MCP backend returned no receipt. The operation outcome is unknown.",
+            )
+        });
+    let body = serde_json::to_vec(&response).context("serialize HTTP JSON-RPC response")?;
+    write_http_response(writer, HttpStatus::Ok, Some(&body)).await
+}
+
+pub(crate) async fn read_http_request_head<R>(
+    reader: &mut BufReader<R>,
+) -> std::result::Result<HttpRequestHead, HttpStatus>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut raw = Vec::new();
+    loop {
+        let mut byte = [0_u8; 1];
+        reader
+            .read_exact(&mut byte)
+            .await
+            .map_err(|_| HttpStatus::BadRequest)?;
+        raw.push(byte[0]);
+        if raw.len() > MAX_HTTP_HEADER_BYTES {
+            return Err(HttpStatus::BadRequest);
+        }
+        if raw.len() >= 4 && raw[raw.len() - 4..] == *b"\r\n\r\n" {
+            break;
+        }
+    }
+    let head = String::from_utf8(raw).map_err(|_| HttpStatus::BadRequest)?;
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().ok_or(HttpStatus::BadRequest)?;
+    let mut parts = request_line.split(' ');
+    let method = parts.next().ok_or(HttpStatus::BadRequest)?;
+    let target = parts.next().ok_or(HttpStatus::BadRequest)?.to_owned();
+    let version = parts.next().ok_or(HttpStatus::BadRequest)?;
+    if parts.next().is_some() {
+        return Err(HttpStatus::BadRequest);
+    }
+    if method.is_empty() || target.is_empty() || version.is_empty() {
+        return Err(HttpStatus::BadRequest);
+    }
+    if !target.starts_with('/') {
+        return Err(HttpStatus::BadRequest);
+    }
+    let method = match method {
+        "POST" => HttpMethod::Post,
+        "GET" => HttpMethod::Get,
+        "DELETE" => HttpMethod::Delete,
+        _ => return Err(HttpStatus::MethodNotAllowed),
+    };
+    if version != "HTTP/1.1" {
+        return Err(HttpStatus::HttpVersionNotSupported);
+    }
+    let mut host = None;
+    let mut origin = None;
+    let mut authorization = None;
+    let mut content_length = None;
+    let mut chunked = false;
+    let mut content_type = None;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let (name, value) = line.split_once(':').ok_or(HttpStatus::BadRequest)?;
+        if name.is_empty() || !name.bytes().all(is_http_token_byte) {
+            return Err(HttpStatus::BadRequest);
+        }
+        let value = value.trim().to_owned();
+        match name.to_ascii_lowercase().as_str() {
+            "host" => {
+                if host.is_some() {
+                    return Err(HttpStatus::BadRequest);
+                }
+                host = Some(value);
+            }
+            "origin" => {
+                if origin.is_some() {
+                    return Err(HttpStatus::Forbidden);
+                }
+                origin = Some(value);
+            }
+            "authorization" => {
+                if authorization.is_some() {
+                    return Err(HttpStatus::Unauthorized);
+                }
+                authorization = Some(value);
+            }
+            "content-length" => {
+                if content_length.is_some() {
+                    return Err(HttpStatus::BadRequest);
+                }
+                if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(HttpStatus::BadRequest);
+                }
+                match value.parse::<usize>() {
+                    Ok(length) => content_length = Some(length),
+                    Err(_) => return Err(HttpStatus::PayloadTooLarge),
+                }
+            }
+            "transfer-encoding" => {
+                if value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
+                {
+                    chunked = true;
+                } else {
+                    return Err(HttpStatus::BadRequest);
+                }
+            }
+            "content-type" => {
+                content_type = Some(value);
+            }
+            _ => {}
+        }
+    }
+    Ok(HttpRequestHead {
+        method,
+        target,
+        host,
+        origin,
+        authorization,
+        content_length,
+        chunked,
+        content_type,
+    })
+}
+
+fn is_http_token_byte(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'!' | b'#'
+            | b'$'
+            | b'%'
+            | b'&'
+            | b'\''
+            | b'*'
+            | b'+'
+            | b'-'
+            | b'.'
+            | b'^'
+            | b'_'
+            | b'`'
+            | b'|'
+            | b'~'
+            | b'0'..=b'9'
+            | b'A'..=b'Z'
+            | b'a'..=b'z'
+    )
+}
+
+async fn write_http_response<W>(
+    writer: &mut BufWriter<W>,
+    status: HttpStatus,
+    body: Option<&[u8]>,
+) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let length = body.map_or(0, <[u8]>::len);
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\ncontent-type: application/json\r\ncontent-length: {length}\r\nconnection: close\r\n",
+        status.code(),
+        status.reason()
+    );
+    if status == HttpStatus::MethodNotAllowed {
+        head.push_str("allow: POST, DELETE\r\n");
+    }
+    if status == HttpStatus::Unauthorized {
+        head.push_str("www-authenticate: Bearer realm=\"mcp-stdio-supervisor\"\r\n");
+    }
+    head.push_str("\r\n");
+    writer
+        .write_all(head.as_bytes())
+        .await
+        .context("write HTTP response head")?;
+    if let Some(body) = body {
+        writer
+            .write_all(body)
+            .await
+            .context("write HTTP response body")?;
+    }
+    writer.flush().await.context("flush HTTP response")?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_bind_accepts_only_loopback() {
+        for address in ["127.0.0.1:18731", "127.12.34.56:0", "[::1]:18731"] {
+            let parsed: SocketAddr = address.parse().expect("test address must parse");
+            assert!(
+                validate_http_bind_addr(parsed).is_ok(),
+                "{address} must be accepted"
+            );
+        }
+        for address in ["0.0.0.0:18731", "192.168.1.10:18731", "[::]:18731"] {
+            let parsed: SocketAddr = address.parse().expect("test address must parse");
+            assert!(
+                validate_http_bind_addr(parsed).is_err(),
+                "{address} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn http_host_guard_accepts_only_loopback_and_matching_port() {
+        for ok_host in [
+            "127.0.0.1",
+            "127.0.0.1:9723",
+            "localhost",
+            "LOCALHOST:9723",
+            "[::1]",
+            "[::1]:9723",
+        ] {
+            assert_eq!(
+                validate_http_host(Some(ok_host), 9723),
+                Ok(()),
+                "expected loopback Host {ok_host} to be accepted"
+            );
+        }
+        assert_eq!(validate_http_host(None, 9723), Err(HttpStatus::BadRequest));
+        for bad_host in [
+            "",
+            "evil.example",
+            "evil.example:9723",
+            "127.0.0.1.evil.example:9723",
+            "localhost.evil.example",
+            "127.0.0.1:9724",
+            "[::1]:9724",
+            "127.0.0.1:0",
+            "192.168.1.5:9723",
+            "0.0.0.0:9723",
+            "127.0.0.1@evil.example",
+            "127.0.0.1/mcp",
+            "127.0.0.1:abc",
+        ] {
+            assert_eq!(
+                validate_http_host(Some(bad_host), 9723),
+                Err(HttpStatus::Forbidden),
+                "expected Host {bad_host:?} to be rejected with 403"
+            );
+        }
+    }
+
+    #[test]
+    fn http_origin_guard_rejects_external_null_and_cross_port_origins() {
+        assert_eq!(validate_http_origin(None, 9723), Ok(()));
+        for ok_origin in [
+            "http://127.0.0.1:9723",
+            "http://localhost:9723",
+            "http://LOCALHOST:9723",
+            "http://[::1]:9723",
+        ] {
+            assert_eq!(
+                validate_http_origin(Some(ok_origin), 9723),
+                Ok(()),
+                "expected loopback Origin {ok_origin} to be accepted on bound_port=9723"
+            );
+        }
+        // Implicit default port 80 is accepted ONLY when bound_port == 80.
+        for port80_origin in ["http://127.0.0.1", "http://localhost", "http://[::1]"] {
+            assert_eq!(
+                validate_http_origin(Some(port80_origin), 80),
+                Ok(()),
+                "expected portless Origin {port80_origin} to match bound_port=80"
+            );
+            assert_eq!(
+                validate_http_origin(Some(port80_origin), 9723),
+                Err(HttpStatus::Forbidden),
+                "portless Origin {port80_origin} (implicit :80) must be rejected on bound_port=9723"
+            );
+        }
+        for bad_origin in [
+            "",
+            "null",
+            "http://localhost:3000",
+            "http://127.0.0.1:80",
+            "http://127.0.0.1:9724",
+            "https://evil.example",
+            "http://evil.example",
+            "http://evil.example:9723",
+            "https://127.0.0.1:9723",
+            "http://127.0.0.1.evil.example",
+            "http://localhost.evil.example:9723",
+            "http://127.0.0.1@evil.example",
+            "http://127.0.0.1:9723/path",
+            "http://127.0.0.1:0",
+            "file:///etc/passwd",
+        ] {
+            assert_eq!(
+                validate_http_origin(Some(bad_origin), 9723),
+                Err(HttpStatus::Forbidden),
+                "expected Origin {bad_origin:?} to be rejected with 403"
+            );
+        }
+    }
+
+    #[test]
+    fn bearer_authorization_guard_enforces_exact_token() {
+        let token = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            validate_bearer_authorization(Some(&format!("Bearer {token}")), token),
+            Ok(())
+        );
+        assert_eq!(
+            validate_bearer_authorization(Some(&format!("bearer {token}")), token),
+            Ok(())
+        );
+        for bad in [
+            None,
+            Some(""),
+            Some("Bearer"),
+            Some("Bearer "),
+            Some("Basic 0123456789abcdef0123456789abcdef"),
+            Some("Bearer 0123456789abcdef0123456789abcde0"),
+            Some("Bearer 0123456789abcdef0123456789abcdef "),
+            Some("Bearer  0123456789abcdef0123456789abcdef"),
+            Some("0123456789abcdef0123456789abcdef"),
+        ] {
+            assert_eq!(
+                validate_bearer_authorization(bad, token),
+                Err(HttpStatus::Unauthorized),
+                "expected Authorization {bad:?} to be rejected with 401"
+            );
+        }
+    }
+
+    mod security_pbt {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(256))]
+
+            #[test]
+            fn pbt_non_loopback_host_is_always_forbidden(
+                label in "[a-z][a-z0-9-]{0,12}",
+                tld in "[a-z]{2,8}",
+                port in 1u16..=65535u16,
+                bound_port in 1u16..=65535u16,
+            ) {
+                let domain = format!("{label}.{tld}");
+                prop_assert_eq!(validate_http_host(Some(&domain), bound_port), Err(HttpStatus::Forbidden));
+                let with_port = format!("{domain}:{port}");
+                prop_assert_eq!(validate_http_host(Some(&with_port), bound_port), Err(HttpStatus::Forbidden));
+                let spoofed_ip = format!("127.0.0.1.{domain}:{bound_port}");
+                prop_assert_eq!(validate_http_host(Some(&spoofed_ip), bound_port), Err(HttpStatus::Forbidden));
+                let spoofed_local = format!("localhost.{domain}:{bound_port}");
+                prop_assert_eq!(validate_http_host(Some(&spoofed_local), bound_port), Err(HttpStatus::Forbidden));
+            }
+
+            #[test]
+            fn pbt_loopback_host_accepts_only_matching_or_omitted_port(
+                bound_port in 1u16..=65535u16,
+                other_port in 1u16..=65535u16,
+                host_kind in 0u8..3u8,
+            ) {
+                let host = match host_kind {
+                    0 => "127.0.0.1",
+                    1 => "localhost",
+                    _ => "[::1]",
+                };
+                prop_assert_eq!(validate_http_host(Some(host), bound_port), Ok(()));
+                let exact = format!("{host}:{bound_port}");
+                prop_assert_eq!(validate_http_host(Some(&exact), bound_port), Ok(()));
+                if other_port != bound_port {
+                    let wrong = format!("{host}:{other_port}");
+                    prop_assert_eq!(validate_http_host(Some(&wrong), bound_port), Err(HttpStatus::Forbidden));
+                }
+            }
+
+            #[test]
+            fn pbt_external_origin_is_always_forbidden(
+                scheme in prop_oneof![Just("http"), Just("https"), Just("HTTPS"), Just("ws"), Just("file")],
+                label in "[a-z][a-z0-9-]{0,12}",
+                tld in "[a-z]{2,8}",
+                port in proptest::option::of(1u16..=65535u16),
+                bound_port in 1u16..=65535u16,
+            ) {
+                let authority = match port {
+                    Some(p) => format!("{label}.{tld}:{p}"),
+                    None => format!("{label}.{tld}"),
+                };
+                let origin = format!("{scheme}://{authority}");
+                prop_assert_eq!(validate_http_origin(Some(&origin), bound_port), Err(HttpStatus::Forbidden));
+            }
+
+            #[test]
+            fn pbt_http_head_parser_fails_closed_on_arbitrary_bytes(
+                raw in proptest::collection::vec(any::<u8>(), 0..512),
+            ) {
+                let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+                let res = rt.block_on(async {
+                    let mut reader = BufReader::new(raw.as_slice());
+                    read_http_request_head(&mut reader).await
+                });
+                // Arbitrary random bytes must never panic; if parsed as Ok, invariants must hold.
+                if let Ok(head) = res {
+                    prop_assert!(head.target.starts_with('/'));
+                }
+            }
+
+            #[test]
+            fn pbt_bearer_auth_accepts_iff_exact_token(
+                expected in "[A-Za-z0-9._~-]{16,48}",
+                candidate in "[A-Za-z0-9._~-]{1,48}",
+            ) {
+                let header = format!("Bearer {candidate}");
+                if candidate == expected {
+                    prop_assert_eq!(validate_bearer_authorization(Some(&header), &expected), Ok(()));
+                    prop_assert!(constant_time_eq(candidate.as_bytes(), expected.as_bytes()));
+                } else {
+                    prop_assert_eq!(
+                        validate_bearer_authorization(Some(&header), &expected),
+                        Err(HttpStatus::Unauthorized)
+                    );
+                    prop_assert!(!constant_time_eq(candidate.as_bytes(), expected.as_bytes()));
+                }
+            }
+        }
+    }
+}

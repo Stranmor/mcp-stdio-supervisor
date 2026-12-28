@@ -3,6 +3,8 @@
 **Crash-resilient Rust stdio supervisor, multi-client Unix-socket broker, and hardened loopback Streamable HTTP facade for stateful MCP (Model Context Protocol) backends.**
 
 [![CI](https://github.com/Stranmor/mcp-stdio-supervisor/actions/workflows/ci.yml/badge.svg)](https://github.com/Stranmor/mcp-stdio-supervisor/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Stranmor/mcp-stdio-supervisor?display_name=tag)](https://github.com/Stranmor/mcp-stdio-supervisor/releases)
+[![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B%20(edition%202024)-orange.svg)](Cargo.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 ## Why This Exists
@@ -15,14 +17,14 @@ Most MCP servers speak JSON-RPC over `stdio` and assume a single long-lived pare
 4. **Slow tool calls freeze new client startups.** While one client runs a 60-second scrape or download, new agents hanging on `initialize` or `tools/list` time out and mark the server dead.
 5. **Protocol-version arrival races.** If an older diagnostic client connects first, it can pin the shared backend to an older MCP protocol generation and break newer clients.
 
-`mcp-stdio-supervisor` solves all five at the transport boundary in a single dependency-light Rust binary (`edition = 2024`, Tokio).
+`mcp-stdio-supervisor` solves all five at the transport boundary in a modular, dependency-light Rust crate (`edition = 2024`, Tokio).
 
 ## Core Guarantees
 
 - **Fail-closed replay policy (read-only only):** Learns `annotations.readOnlyHint` dynamically from the backend's `tools/list` response. After a backend restart, only proven read-only calls (`initialize`, `ping`, `tools/list`, `resources/list`, `prompts/list`, and tools explicitly annotated `readOnlyHint: true`) are replayed once. Non-read-only mutations are **never** blindly replayed—if a receipt is lost mid-flight, the supervisor returns an explicit JSON-RPC error (`-32080`) stating that the mutation outcome is unknown.
 - **Non-blocking control-plane cache (`RwLock`):** Once the shared backend finishes handshake and `tools/list`, the daemon serves `initialize`, `notifications/initialized`, and `tools/list` from an `RwLock` cache decoupled from the backend execution mutex. Long-running tool calls never stall new agent handshakes.
 - **Canonical protocol-version pinning:** Optional `backend.protocol_version` enforces a single deterministic MCP protocol version regardless of client arrival order, normalizing reconnect bootstraps for every client.
-- **Dual-deadline recycling + PID-verified detached daemon recovery:** Fast ceiling for read-only calls (default `45s`, configurable via `MCP_SUPERVISOR_READ_ONLY_DEADLINE_SECS`) vs. mutating ceiling (default `240s`, `MCP_SUPERVISOR_REQUEST_DEADLINE_SECS`). Optional `detached_daemon_pid_file` lets the supervisor recycle a wedged detached backend daemon **only after verifying `/proc/<pid>/cmdline`** against configured executable markers so a recycled OS PID is never signalled.
+- **Dual-deadline recycling + PID-verified detached daemon recovery:** Fast ceiling for read-only calls (default `45s`, configurable via `MCP_SUPERVISOR_READ_ONLY_DEADLINE_SECS`) vs. mutating ceiling (default `240s`, `MCP_SUPERVISOR_REQUEST_DEADLINE_SECS`). Optional `detached_daemon_pid_file` lets the supervisor recycle a wedged detached backend daemon **only after verifying `/proc/<pid>/stat` start time and `/proc/<pid>/cmdline`** against configured executable markers so a recycled OS PID is never signalled.
 - **Hardened loopback-only Streamable HTTP (`POST /mcp`):** `--daemon --http 127.0.0.1:<port>` exposes the same shared backend over stateless HTTP/1.1 with:
   - Fail-closed loopback-only bind validation (`127.0.0.0/8` or `::1` only).
   - Strict `Host` and `Origin` header validation against DNS rebinding and cross-port loopback requests (`Host` allows `127.0.0.1`, `localhost`, `[::1]` matching port when present; `Origin` requires exact port match including implicit `:80` rejected on non-80 listeners).
@@ -31,11 +33,11 @@ Most MCP servers speak JSON-RPC over `stdio` and assume a single long-lived pare
 - **Secret isolation (`zeroize`):** Supports clean environment isolation (`clear: true`), explicit env inheritance, owner-only (`0600`) `dotenv` keys, and `sops` decryption held in `zeroize::Zeroizing<String>` buffers inside the supervisor before child spawn—rejecting secret-looking keys (`*_TOKEN`, `*_SECRET`, `*_KEY`, `*_PASSWORD`, `*_HASH`, `*_COOKIE`) placed in static JSON config.
 - **Bounded graceful shutdown:** `SIGTERM`/`SIGINT` enforces a hard 5-second shutdown deadline in both direct stdio and `--daemon` modes, reaping abandoned child processes cleanly so service managers never hang in `stop-sigterm`.
 
-## Architecture Overview
+## Architecture & Module Layout
 
 ```mermaid
 flowchart LR
-  C1["Agent A (stdio --client)"] -->|Unix Socket| D["mcp-stdio-supervisor (--daemon)"]
+  C1["Agent A (stdio --client)"] -->|Unix Socket| D
   C2["Agent B (stdio --client)"] -->|Unix Socket| D
   C3["HTTP Client (POST /mcp)"] -->|Loopback HTTP/1.1| D
 
@@ -48,7 +50,18 @@ flowchart LR
   D -->|stdio JSON-RPC| B["Stateful MCP Backend\n(Auto-restarted + Re-bootstrapped)"]
 ```
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for wire framing, HTTP/1.1 contract details, error code semantics, and recovery state transitions.
+| Module | Responsibility |
+| --- | --- |
+| [`src/lib.rs`](src/lib.rs) | Crate entrypoint, CLI dispatch (`Args`, `run_cli`, `run_with_args`), and public module surface |
+| [`src/config.rs`](src/config.rs) | Strict `0600` JSON schema validation, exclusive `flock` leases, `dotenv`/`sops` late-binding in `Zeroizing` memory |
+| [`src/protocol.rs`](src/protocol.rs) | Bounded JSON-RPC 2.0 framing, canonical MCP protocol-version pinning, fail-closed replay classification |
+| [`src/process.rs`](src/process.rs) | Child stdio I/O and Linux `/proc/<pid>/{stat,cmdline}` identity verification for detached daemons |
+| [`src/runtime.rs`](src/runtime.rs) | Single-backend crash recovery, bootstrap replay, dual deadlines, and direct stdio loop |
+| [`src/broker.rs`](src/broker.rs) | Multi-client Unix-socket broker (`--daemon`), lock-free `RwLock` control-plane cache, and `--client` proxy |
+| [`src/http.rs`](src/http.rs) | Hardened loopback HTTP/1.1 facade (`POST /mcp`), DNS-rebinding `Host`/`Origin` guards, constant-time Bearer auth |
+| [`src/main.rs`](src/main.rs) | Thin binary wrapper invoking `mcp_stdio_supervisor::run_cli()` |
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for wire framing, HTTP/1.1 contract details, error code semantics, and recovery state transitions, and [SECURITY.md](SECURITY.md) for the security model and disclosure policy.
 
 ## Quickstart
 
@@ -62,6 +75,8 @@ cargo build --release
 ```
 
 ### Configuration (`supervisor.json`)
+
+See [`examples/supervisor.example.json`](examples/supervisor.example.json) for a ready-to-copy template.
 
 > **Permissions & binary requirements:** `supervisor.json`, `dotenv`/`sops` files, and `--http-auth-token-file` must be regular non-symlink files with mode `0600` (`chmod 600 supervisor.json`); the broker socket parent directory must have mode `0700` (`chmod 700 /run/user/1000/my-mcp`); and `backend.executable` must be an absolute non-symlink regular file (use `readlink -f` if your binary is symlinked).
 
@@ -128,10 +143,15 @@ mcp-stdio-supervisor --config supervisor.json --client
 
 The test suite exercises real child processes (`mcp-stdio-supervisor-fixture`), Unix sockets, loopback TCP, `SIGTERM` reaping, and property-based tests (`proptest`):
 
-- `src/main.rs` unit + `proptest` tests: secret-name guard (`*_KEY`/`*_HASH`/`*_TOKEN`/`*_SECRET`), `0600` `dotenv` resolution & rejection, loopback `Host`/`Origin`/Bearer guards, arbitrary-byte HTTP head parser `proptest`, protocol-version normalization, read-only method & tool classification, and explicit detached-daemon marker isolation.
-- `tests/recovery.rs`: transparent backend crash recovery, read-only replay-once, mutation unknown-outcome protection, and `deny_non_read_only_tools` fail-closed enforcement.
-- `tests/broker.rs`: multi-client serialization, lock-free control-plane cache during slow tool calls, daemon generation reconnect, strict cold-start auto-bootstrap, bounded `SIGTERM` shutdown, and `/proc/<pid>/cmdline`-guarded detached daemon recycling.
-- `tests/http.rs`: strict HTTP/1.1 framing, DNS rebinding `Host` rejections, `0600` Bearer auth enforcement, `405`/`204`/`404` contract, chunked/batch/oversized rejection, and concurrent client isolation.
+- **Module unit & `proptest` suites** (`src/config.rs`, `src/protocol.rs`, `src/runtime.rs`, `src/broker.rs`, `src/http.rs`): secret-name guard (`*_KEY`/`*_HASH`/`*_TOKEN`/`*_SECRET`), `0600` `dotenv` resolution & rejection, SOPS key sanitization, loopback `Host`/`Origin`/Bearer guards, arbitrary-byte HTTP head parser `proptest`, protocol-version normalization, fail-closed `BrokerCache` clears, read-only method & tool classification, and explicit detached-daemon marker isolation.
+- [`tests/recovery.rs`](tests/recovery.rs): transparent backend crash recovery, read-only replay-once, mutation unknown-outcome protection, and `deny_non_read_only_tools` fail-closed enforcement.
+- [`tests/broker.rs`](tests/broker.rs): multi-client serialization, lock-free control-plane cache during slow tool calls, daemon generation reconnect, strict cold-start auto-bootstrap, bounded `SIGTERM` shutdown, and `/proc/<pid>/cmdline`-guarded detached daemon recycling.
+- [`tests/http.rs`](tests/http.rs): strict HTTP/1.1 framing, DNS rebinding `Host` rejections, `0600` Bearer auth enforcement, `405`/`204`/`404` contract, chunked/batch/oversized rejection, and concurrent client isolation.
+
+## Changelog & Security
+
+- Release notes: [CHANGELOG.md](CHANGELOG.md)
+- Security model & reporting: [SECURITY.md](SECURITY.md)
 
 ## License
 

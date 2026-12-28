@@ -1,0 +1,81 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: Build & Publish Static Linux Binary
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable with musl target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build static x86_64-unknown-linux-musl binary
+        run: cargo build --release --locked --target x86_64-unknown-linux-musl --bin mcp-stdio-supervisor
+
+      - name: Verify binary & package archive
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          BIN="target/x86_64-unknown-linux-musl/release/mcp-stdio-supervisor"
+          strip "$BIN"
+          file "$BIN"
+          "$BIN" --version
+          STAGE="mcp-stdio-supervisor-${TAG}-x86_64-unknown-linux-musl"
+          mkdir -p "$STAGE/examples"
+          cp "$BIN" "$STAGE/mcp-stdio-supervisor"
+          cp README.md LICENSE CHANGELOG.md SECURITY.md "$STAGE/"
+          cp examples/supervisor.example.json "$STAGE/examples/"
+          tar -czf "${STAGE}.tar.gz" "$STAGE"
+          sha256sum "${STAGE}.tar.gz" > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          ARCHIVE="mcp-stdio-supervisor-${TAG}-x86_64-unknown-linux-musl.tar.gz"
+          cat > RELEASE_NOTES.md <<EOF
+          ## mcp-stdio-supervisor ${TAG}
+
+          Modular Rust stdio supervisor, multi-client Unix-socket broker, and hardened loopback Streamable HTTP facade for stateful MCP backends.
+
+          ### Highlights
+          - **Modular crate architecture:** clean separation across \`config\`, \`protocol\`, \`process\`, \`runtime\`, \`broker\`, and \`http\` modules with strict \`RUSTDOCFLAGS=-D warnings\` documentation.
+          - **Fail-closed replay safety:** dynamically learns \`annotations.readOnlyHint: true\` from \`tools/list\`, safely replays read-only calls once after restart, and returns explicit \`-32080\` unknown-outcome errors for mutations.
+          - **Non-blocking control-plane cache (\`RwLock\`):** serves \`initialize\` and \`tools/list\` concurrently without blocking on long-running backend calls.
+          - **Hardened loopback HTTP/1.1 facade (\`POST /mcp\`):** loopback-only bind, strict \`Host\`/\`Origin\` DNS-rebinding guards, constant-time \`0600\` Bearer auth, RFC 9112 §9.6 graceful half-close, bounded concurrency/timeouts, and \`proptest\` fuzz coverage.
+          - **PID-verified detached daemon recycling:** verifies both \`/proc/<pid>/stat\` start time and \`/proc/<pid>/cmdline\` basenames before signalling.
+
+          ### Install static Linux x86_64 binary
+          \`\`\`bash
+          curl -LO https://github.com/Stranmor/mcp-stdio-supervisor/releases/download/${TAG}/${ARCHIVE}
+          curl -LO https://github.com/Stranmor/mcp-stdio-supervisor/releases/download/${TAG}/SHA256SUMS
+          sha256sum -c SHA256SUMS
+          tar -xzf ${ARCHIVE}
+          ./mcp-stdio-supervisor-${TAG}-x86_64-unknown-linux-musl/mcp-stdio-supervisor --version
+          \`\`\`
+          EOF
+          gh release create "${TAG}" "${ARCHIVE}" SHA256SUMS \
+            --title "mcp-stdio-supervisor ${TAG}" \
+            --notes-file RELEASE_NOTES.md

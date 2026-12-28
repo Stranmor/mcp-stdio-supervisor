@@ -1,0 +1,624 @@
+//! Shared Unix-socket multi-client broker daemon, lock-free control-plane cache, and `--client` proxy.
+
+use std::collections::HashSet;
+use std::net::SocketAddr;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::io::{BufReader, BufWriter};
+use tokio::net::{TcpListener, UnixListener, UnixStream};
+use tokio::process::Command;
+use tokio::sync::{Mutex, RwLock, Semaphore};
+use tokio::time::{Instant, sleep, timeout};
+use tracing::{info, warn};
+
+use crate::config::{
+    BrokerConfig, LeaseSet, SupervisorConfig, load_http_auth_token,
+    read_only_request_deadline_secs, request_deadline_secs,
+};
+use crate::http::{
+    MAX_CONCURRENT_HTTP_CONNECTIONS, handle_http_connection, validate_http_bind_addr,
+};
+use crate::process::SHUTDOWN_DEADLINE;
+use crate::protocol::{
+    ClientBootstrap, MAX_BROKER_FRAME_BYTES, ProtocolState, SUPERVISOR_BACKEND_ERROR,
+    SUPERVISOR_PROTOCOL_ERROR, classify_request, initialize_protocol_version,
+    is_always_read_only_method, json_rpc_error_value, parse_request, read_bounded_line,
+    response_with_id, update_client_protocol_state, validate_bootstrap, write_json_line,
+};
+use crate::runtime::Runtime;
+
+/// Wire protocol version spoken over the local Unix-socket broker.
+pub const BROKER_PROTOCOL_VERSION: u32 = 1;
+
+/// Maximum time the broker waits for a single request frame after accept.
+pub const BROKER_FRAME_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
+pub(crate) struct BrokerCache {
+    pub initialize_response: Option<Value>,
+    pub initialized_notification: Option<Value>,
+    pub tools_list_response: Option<Value>,
+    pub read_only_tools: HashSet<String>,
+}
+
+impl BrokerCache {
+    pub(crate) fn update_from(&mut self, state: &ProtocolState) {
+        if state.initialize_response.is_some() {
+            self.initialize_response = state.initialize_response.clone();
+        }
+        if state.initialized_notification.is_some() {
+            self.initialized_notification = state.initialized_notification.clone();
+        }
+        // Always propagate tool-catalog clears fail-closed so a failed refresh
+        // or timeout recycle never leaves stale pre-restart permissions cached.
+        self.tools_list_response = state.tools_list_response.clone();
+        self.read_only_tools = state.read_only_tools.clone();
+    }
+}
+
+/// Shared multi-client runtime pairing a serialized backend [`Mutex`] with a
+/// lock-free [`RwLock`] control-plane cache for `initialize` and `tools/list`.
+pub struct BrokerRuntime {
+    runtime: Mutex<Runtime>,
+    cache: RwLock<BrokerCache>,
+}
+
+impl BrokerRuntime {
+    /// Constructs a new shared broker runtime around `config`.
+    pub fn new(config: SupervisorConfig) -> Self {
+        Self {
+            runtime: Mutex::new(Runtime::new(config)),
+            cache: RwLock::new(BrokerCache::default()),
+        }
+    }
+
+    /// Handles a client request via the lock-free control-plane cache or the
+    /// serialized backend with dual read-only / mutating deadlines.
+    pub async fn handle(&self, bootstrap: &ClientBootstrap, request: Value) -> Vec<Value> {
+        let request_id = request.get("id").cloned().unwrap_or(Value::Null);
+        let request_method = request
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("<unknown>")
+            .to_string();
+        if let Err(error) = validate_bootstrap(bootstrap) {
+            return vec![json_rpc_error_value(
+                &request_id,
+                SUPERVISOR_PROTOCOL_ERROR,
+                format!("client bootstrap was rejected: {error}"),
+            )];
+        }
+
+        if let Some(messages) = self.fast_path(&request).await {
+            return messages;
+        }
+
+        let mut runtime = self.runtime.lock().await;
+        if let Err(error) = runtime.adopt_bootstrap(bootstrap) {
+            return vec![json_rpc_error_value(
+                &request_id,
+                SUPERVISOR_PROTOCOL_ERROR,
+                format!("client bootstrap was rejected: {error}"),
+            )];
+        }
+        // Every client request is serialized behind this one backend, so an
+        // exchange that never returns freezes the whole tooling surface: reads,
+        // probes, and health checks queue behind it with no answer. A deadline
+        // turns silence into a transport error the caller can act on, and a
+        // backend that blew the deadline cannot serve anything else, so it (and
+        // any detached shared daemon it fronts) is replaced.
+        // A mutating call may have reached the backend before the deadline: the
+        // backend is killed, so the effect can no longer be observed here. The
+        // caller must be told the outcome is unproven and must not resend it as
+        // if nothing had happened.
+        let mutating = self.is_mutating_call(&request).await;
+        let deadline = Duration::from_secs(if mutating {
+            request_deadline_secs()
+        } else {
+            read_only_request_deadline_secs()
+        });
+        let messages = match timeout(deadline, runtime.handle(request)).await {
+            Ok(messages) => messages,
+            Err(_) => {
+                warn!(
+                    method = %request_method,
+                    mutating,
+                    deadline_seconds = deadline.as_secs(),
+                    "supervised MCP backend request exceeded deadline; recycling backend"
+                );
+                runtime.stop().await;
+                runtime.state.read_only_tools.clear();
+                runtime.state.tools_list_response = None;
+                let recycled_detached = runtime.recycle_detached_daemon().await;
+                self.cache.write().await.update_from(&runtime.state);
+                let suffix = if recycled_detached {
+                    "and the detached backend daemon were restarted"
+                } else {
+                    "was restarted"
+                };
+                let message = if mutating {
+                    format!(
+                        "supervised MCP backend did not answer within {}s. The operation outcome is unknown: the effect may already be applied, so inspect canonical state before retrying. The abandoned request was not replayed and the backend {suffix}.",
+                        deadline.as_secs()
+                    )
+                } else {
+                    format!(
+                        "supervised MCP backend did not answer within {}s; the read was abandoned and the backend {suffix}",
+                        deadline.as_secs()
+                    )
+                };
+                return vec![json_rpc_error_value(
+                    &request_id,
+                    SUPERVISOR_BACKEND_ERROR,
+                    message,
+                )];
+            }
+        };
+        self.cache.write().await.update_from(&runtime.state);
+        messages
+    }
+
+    /// Mirrors `classify_request` for deadline and timeout wording:
+    /// protocol read-only methods and `notifications/initialized` use the fast
+    /// read-only ceiling; `tools/call` is read-only iff the cached catalog
+    /// explicitly marks the tool read-only (`readOnlyHint` or `read_only_hint`);
+    /// all uncatalogued or custom methods fail closed as mutating.
+    async fn is_mutating_call(&self, request: &Value) -> bool {
+        let Some(method) = request.get("method").and_then(Value::as_str) else {
+            return true;
+        };
+        if method == "notifications/initialized" || is_always_read_only_method(method) {
+            return false;
+        }
+        if method != "tools/call" {
+            return true;
+        }
+        let name = request
+            .pointer("/params/name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let cache = self.cache.read().await;
+        !cache.read_only_tools.contains(name)
+    }
+
+    async fn fast_path(&self, request: &Value) -> Option<Vec<Value>> {
+        let parsed = parse_request(request).ok()?;
+        let cache = self.cache.read().await;
+        match parsed.method.as_str() {
+            "initialize" => {
+                initialize_protocol_version(request).ok()?;
+                let response = cache.initialize_response.as_ref()?;
+                Some(vec![response_with_id(response.clone(), &parsed.id)])
+            }
+            "notifications/initialized" if cache.initialized_notification.is_some() => {
+                Some(Vec::new())
+            }
+            "tools/list" => {
+                let response = cache.tools_list_response.as_ref()?;
+                Some(vec![response_with_id(response.clone(), &parsed.id)])
+            }
+            _ => None,
+        }
+    }
+
+    /// Stops the underlying supervised backend process.
+    pub async fn stop(&self) {
+        self.runtime.lock().await.stop().await;
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BrokerRequest {
+    version: u32,
+    bootstrap: ClientBootstrap,
+    request: Value,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BrokerResponse {
+    version: u32,
+    messages: Vec<Value>,
+}
+
+struct SocketGuard(PathBuf);
+
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        if std::fs::symlink_metadata(&self.0).is_ok_and(|metadata| metadata.file_type().is_socket())
+        {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+}
+
+/// Runs the shared multi-client Unix-socket broker daemon and optional loopback
+/// Streamable HTTP facade until `SIGTERM`/`SIGINT`.
+pub async fn run_broker_daemon(
+    config: SupervisorConfig,
+    http_address: Option<SocketAddr>,
+    cli_http_auth_token_file: Option<PathBuf>,
+) -> Result<()> {
+    let broker = config
+        .broker
+        .clone()
+        .context("--daemon requires a broker configuration")?;
+    let http_auth_token_file =
+        cli_http_auth_token_file.or_else(|| broker.http_auth_token_file.clone());
+    let http_auth_token = match (&http_address, &http_auth_token_file) {
+        (Some(_), Some(path)) => Some(Arc::new(load_http_auth_token(path)?)),
+        _ => None,
+    };
+    let mut lease_paths = Vec::with_capacity(config.exclusive_locks.len().saturating_add(1));
+    lease_paths.push(broker.lock_path.clone());
+    lease_paths.extend(config.exclusive_locks.iter().cloned());
+    let _leases = LeaseSet::acquire(&lease_paths)?;
+
+    if let Ok(metadata) = std::fs::symlink_metadata(&broker.socket_path) {
+        anyhow::ensure!(
+            metadata.file_type().is_socket(),
+            "broker socket path exists and is not a socket"
+        );
+        if UnixStream::connect(&broker.socket_path).await.is_ok() {
+            bail!("broker socket already has a live owner");
+        }
+        std::fs::remove_file(&broker.socket_path).with_context(|| {
+            format!(
+                "remove stale broker socket {}",
+                broker.socket_path.display()
+            )
+        })?;
+    }
+
+    let listener = UnixListener::bind(&broker.socket_path)
+        .with_context(|| format!("bind broker socket {}", broker.socket_path.display()))?;
+    std::fs::set_permissions(&broker.socket_path, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("secure broker socket {}", broker.socket_path.display()))?;
+    let _socket_guard = SocketGuard(broker.socket_path.clone());
+    let http_listener = if let Some(address) = http_address {
+        validate_http_bind_addr(address).map_err(|error| anyhow::anyhow!(error))?;
+        let listener = TcpListener::bind(address)
+            .await
+            .with_context(|| format!("bind HTTP listener {address}"))?;
+        let bound_addr = listener.local_addr()?;
+        info!(
+            http = %bound_addr,
+            auth_enabled = http_auth_token.is_some(),
+            "shared MCP HTTP facade is ready"
+        );
+        Some((listener, bound_addr.port()))
+    } else {
+        None
+    };
+    let runtime = Arc::new(BrokerRuntime::new(config));
+    info!(socket = %broker.socket_path.display(), "shared MCP broker is ready");
+    let http_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_HTTP_CONNECTIONS));
+
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("register SIGTERM handler")?;
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .context("register SIGINT handler")?;
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (stream, _) = accepted.context("accept broker client")?;
+                let runtime = Arc::clone(&runtime);
+                tokio::spawn(async move {
+                    if let Err(error) = handle_broker_connection(stream, runtime).await {
+                        warn!(error = %error, "broker client request failed");
+                    }
+                });
+            }
+            accepted = async {
+                match &http_listener {
+                    Some((listener, bound_port)) => Some((listener.accept().await, *bound_port)),
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some((accepted, bound_port)) = accepted {
+                    let (stream, peer) = accepted.context("accept HTTP client")?;
+                    let Ok(permit) = Arc::clone(&http_permits).try_acquire_owned() else {
+                        warn!(%peer, "HTTP concurrency limit reached; rejecting connection");
+                        drop(stream);
+                        continue;
+                    };
+                    let runtime = Arc::clone(&runtime);
+                    let http_auth_token = http_auth_token.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        if let Err(error) =
+                            handle_http_connection(stream, peer, bound_port, runtime, http_auth_token)
+                                .await
+                        {
+                            warn!(error = %error, "HTTP client request failed");
+                        }
+                    });
+                }
+            }
+            _ = terminate.recv() => break,
+            _ = interrupt.recv() => break,
+        }
+    }
+    // Bounded shutdown: an in-flight backend exchange holds the runtime mutex
+    // for as long as the backend stays silent, and a wedged backend never
+    // answers. After the deadline the process exits anyway; the dropped child
+    // handles reap the backend (kill_on_drop).
+    match timeout(SHUTDOWN_DEADLINE, runtime.stop()).await {
+        Ok(()) => {}
+        Err(_) => warn!(
+            deadline_seconds = SHUTDOWN_DEADLINE.as_secs(),
+            "shutdown deadline expired while an in-flight request held the backend; exiting anyway"
+        ),
+    }
+    Ok(())
+}
+
+async fn handle_broker_connection(stream: UnixStream, runtime: Arc<BrokerRuntime>) -> Result<()> {
+    let (read_half, write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let mut writer = BufWriter::new(write_half);
+    let line = timeout(
+        BROKER_FRAME_READ_TIMEOUT,
+        read_bounded_line(&mut reader, MAX_BROKER_FRAME_BYTES),
+    )
+    .await
+    .context("broker request read timed out")??
+    .context("broker client disconnected before sending a request")?;
+    let envelope: BrokerRequest = serde_json::from_str(line.trim_end_matches(['\r', '\n']))
+        .context("parse broker request envelope")?;
+    anyhow::ensure!(
+        envelope.version == BROKER_PROTOCOL_VERSION,
+        "unsupported broker protocol version"
+    );
+
+    let messages = runtime.handle(&envelope.bootstrap, envelope.request).await;
+    let response = BrokerResponse {
+        version: BROKER_PROTOCOL_VERSION,
+        messages,
+    };
+    write_json_line(&mut writer, &serde_json::to_value(response)?).await
+}
+
+/// Runs the local `stdio` proxy (`--client`) that forwards MCP frames to a
+/// shared broker daemon over the configured Unix socket.
+pub async fn run_broker_client(config: SupervisorConfig) -> Result<()> {
+    let broker = config
+        .broker
+        .clone()
+        .context("--client requires a broker configuration")?;
+    let mut stdin = BufReader::new(tokio::io::stdin());
+    let mut stdout = BufWriter::new(tokio::io::stdout());
+    let mut state = ProtocolState::default();
+
+    loop {
+        let Some(line) = read_bounded_line(&mut stdin, MAX_BROKER_FRAME_BYTES)
+            .await
+            .context("read broker-client stdin")?
+        else {
+            return Ok(());
+        };
+        let raw = line.trim_end_matches(['\r', '\n']);
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let request: Value = match serde_json::from_str(raw) {
+            Ok(request) => request,
+            Err(error) => {
+                write_json_line(
+                    &mut stdout,
+                    &json_rpc_error_value(
+                        &Value::Null,
+                        -32_700,
+                        format!("invalid JSON-RPC request: {error}"),
+                    ),
+                )
+                .await?;
+                continue;
+            }
+        };
+        let parsed = match parse_request(&request) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                write_json_line(
+                    &mut stdout,
+                    &json_rpc_error_value(
+                        request.get("id").unwrap_or(&Value::Null),
+                        -32_700,
+                        format!("invalid JSON-RPC request: {error}"),
+                    ),
+                )
+                .await?;
+                continue;
+            }
+        };
+        let policy = classify_request(&parsed, &state);
+        // Never replay a tools/call across a daemon disconnect/restart using
+        // stale gen-1 client permissions: only always-read-only protocol methods
+        // retry across broker reconnects, and a disconnect clears local cache.
+        let reconnect_replay_safe = policy.replay_safe
+            && (parsed.method != "tools/call" || is_always_read_only_method(&parsed.method));
+        let envelope = BrokerRequest {
+            version: BROKER_PROTOCOL_VERSION,
+            bootstrap: state.bootstrap(),
+            request: request.clone(),
+        };
+
+        let response = match broker_roundtrip(&broker, &envelope, reconnect_replay_safe).await {
+            Ok(response) => response,
+            Err(error) => {
+                state.read_only_tools.clear();
+                state.tools_list_response = None;
+                warn!(
+                    method = %parsed.method,
+                    tool = parsed.tool_name.as_deref().unwrap_or(""),
+                    replay_safe = policy.replay_safe,
+                    error = %error,
+                    "shared MCP broker unavailable; preserving client stdio"
+                );
+                if policy.expects_response {
+                    let message = if reconnect_replay_safe {
+                        "The shared MCP broker was unavailable after bounded reconnect attempts. The stdio transport remains active; retry the same read-only request."
+                    } else {
+                        "The shared MCP broker connection ended before a receipt. The operation outcome is unknown and was not replayed. Inspect canonical state before retrying; the stdio transport remains active."
+                    };
+                    write_json_line(
+                        &mut stdout,
+                        &json_rpc_error_value(&parsed.id, SUPERVISOR_BACKEND_ERROR, message),
+                    )
+                    .await?;
+                }
+                continue;
+            }
+        };
+        anyhow::ensure!(
+            response.version == BROKER_PROTOCOL_VERSION,
+            "broker returned an incompatible protocol version"
+        );
+
+        let catalog_invalidated = response.messages.iter().any(|message| {
+            message.get("method").and_then(Value::as_str)
+                == Some("notifications/tools/list_changed")
+        });
+        if catalog_invalidated {
+            state.read_only_tools.clear();
+            state.tools_list_response = None;
+        }
+        let matching_response = response
+            .messages
+            .iter()
+            .find(|message| message.get("id") == Some(&parsed.id));
+        update_client_protocol_state(&mut state, &request, &parsed, matching_response);
+        for message in response.messages {
+            write_json_line(&mut stdout, &message).await?;
+        }
+    }
+}
+
+async fn broker_roundtrip(
+    broker: &BrokerConfig,
+    envelope: &BrokerRequest,
+    replay_safe: bool,
+) -> Result<BrokerResponse> {
+    let attempts = if replay_safe { 2 } else { 1 };
+    let mut last_error = None;
+    for attempt in 0..attempts {
+        match broker_roundtrip_once(broker, envelope).await {
+            Ok(response) => return Ok(response),
+            Err(error) => {
+                warn!(attempt, error = %error, "broker roundtrip failed");
+                last_error = Some(error);
+            }
+        }
+    }
+    Err(last_error.context("broker roundtrip did not run")?)
+}
+
+async fn broker_roundtrip_once(
+    broker: &BrokerConfig,
+    envelope: &BrokerRequest,
+) -> Result<BrokerResponse> {
+    let stream = connect_broker(broker).await?;
+    let (read_half, write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let mut writer = BufWriter::new(write_half);
+    write_json_line(&mut writer, &serde_json::to_value(envelope)?).await?;
+
+    let line = read_bounded_line(&mut reader, MAX_BROKER_FRAME_BYTES)
+        .await
+        .context("read broker response")?
+        .context("broker closed the request connection before responding")?;
+    serde_json::from_str(line.trim_end_matches(['\r', '\n']))
+        .context("parse broker response envelope")
+}
+
+async fn connect_broker(broker: &BrokerConfig) -> Result<UnixStream> {
+    let deadline = Instant::now()
+        .checked_add(Duration::from_millis(broker.connect_timeout_ms))
+        .context("broker connect timeout exceeds the monotonic clock range")?;
+    let mut autostart_attempted = false;
+    let mut last_error = match UnixStream::connect(&broker.socket_path).await {
+        Ok(stream) => return Ok(stream),
+        Err(error) => error,
+    };
+    loop {
+        if !autostart_attempted {
+            autostart_attempted = true;
+            if let Some(unit) = &broker.systemd_unit {
+                let status = Command::new("systemctl")
+                    .arg("--user")
+                    .arg("start")
+                    .arg(unit)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .await;
+                if !status.is_ok_and(|status| status.success()) {
+                    warn!(
+                        unit,
+                        "could not autostart shared MCP broker through systemd"
+                    );
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+        match UnixStream::connect(&broker.socket_path).await {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
+        .with_context(|| format!("connect broker socket {}", broker.socket_path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::protocol::read_only_tools;
+
+    #[test]
+    fn broker_cache_clears_stale_tools_list_when_state_resets_fail_closed() {
+        let mut cache = BrokerCache::default();
+        let mut state = ProtocolState::default();
+        let catalog = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "tools": [
+                    { "name": "health", "annotations": { "readOnlyHint": true } }
+                ]
+            }
+        });
+        state.read_only_tools = read_only_tools(&catalog);
+        state.tools_list_response = Some(catalog);
+        cache.update_from(&state);
+        assert!(cache.tools_list_response.is_some());
+        assert!(cache.read_only_tools.contains("health"));
+
+        // Simulate failed bootstrap refresh or timeout recycle clearing state fail-closed.
+        state.read_only_tools.clear();
+        state.tools_list_response = None;
+        cache.update_from(&state);
+        assert!(
+            cache.tools_list_response.is_none(),
+            "BrokerCache must clear stale tools_list_response when ProtocolState resets"
+        );
+        assert!(
+            cache.read_only_tools.is_empty(),
+            "BrokerCache must clear stale read_only_tools when ProtocolState resets"
+        );
+    }
+}

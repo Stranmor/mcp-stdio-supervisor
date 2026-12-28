@@ -4,12 +4,17 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
-authors = ["Stranmor"]
+authors = ["Ivan Plankin <stranmor@gmail.com>"]
 description = "Crash-resilient Rust stdio supervisor, shared Unix-socket broker, and loopback Streamable HTTP facade for stateful MCP backends"
 readme = "README.md"
 repository = "https://github.com/Stranmor/mcp-stdio-supervisor"
+documentation = "https://github.com/Stranmor/mcp-stdio-supervisor#readme"
 keywords = ["mcp", "stdio", "supervisor", "tokio", "json-rpc"]
 categories = ["command-line-utilities", "network-programming", "asynchronous"]
+
+[lib]
+name = "mcp_stdio_supervisor"
+path = "src/lib.rs"
 
 [[bin]]
 name = "mcp-stdio-supervisor"

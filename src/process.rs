@@ -1,0 +1,260 @@
+//! Child-process stdio management and `/proc/<pid>` identity verification for detached daemons.
+
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde_json::Value;
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::time::timeout;
+
+use crate::config::{SupervisorConfig, resolve_environment};
+use crate::protocol::{
+    MAX_BROKER_FRAME_BYTES, RequestPolicy, read_bounded_line, validate_backend_response,
+};
+
+/// Grace period for a killed child process to exit before abandoning `wait()`.
+pub const BACKEND_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Grace for in-flight work after `SIGTERM`/`SIGINT` before the daemon abandons
+/// it and exits anyway.
+///
+/// A silent backend holds the runtime mutex for as long as it fails to answer,
+/// so waiting without a deadline can leave the daemon stuck in `stop-sigterm`
+/// until the service manager sends `SIGKILL`. Keeping this well below typical
+/// service stop timeouts (30 s) guarantees predictable shutdown and child reaping.
+pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
+
+pub(crate) struct BackendExchange {
+    pub notifications: Vec<Value>,
+    pub response: Option<Value>,
+}
+
+pub(crate) struct BackendProcess {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl BackendProcess {
+    pub(crate) async fn spawn(config: &SupervisorConfig) -> Result<Self> {
+        let environment = resolve_environment(&config.environment).await?;
+        let mut command = Command::new(&config.backend.executable);
+        command
+            .args(&config.backend.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true);
+        if let Some(cwd) = &config.backend.cwd {
+            command.current_dir(cwd);
+        }
+        if config.environment.clear {
+            command.env_clear();
+        }
+        for (key, value) in &environment.0 {
+            command.env(key, value.as_str());
+        }
+        let mut child = command.spawn().context("spawn supervised MCP backend")?;
+        let stdin = child
+            .stdin
+            .take()
+            .context("supervised MCP backend stdin is unavailable")?;
+        let stdout = child
+            .stdout
+            .take()
+            .context("supervised MCP backend stdout is unavailable")?;
+        Ok(Self {
+            child,
+            stdin,
+            stdout: BufReader::new(stdout),
+        })
+    }
+
+    pub(crate) async fn exchange(
+        &mut self,
+        request: &Value,
+        policy: RequestPolicy,
+        request_id: &Value,
+    ) -> Result<BackendExchange> {
+        let raw_request = serde_json::to_vec(request).context("serialize backend request")?;
+        self.stdin
+            .write_all(&raw_request)
+            .await
+            .context("write request to supervised MCP backend")?;
+        self.stdin
+            .write_all(b"\n")
+            .await
+            .context("terminate supervised MCP backend request")?;
+        self.stdin
+            .flush()
+            .await
+            .context("flush supervised MCP backend request")?;
+
+        if !policy.expects_response {
+            return Ok(BackendExchange {
+                notifications: Vec::new(),
+                response: None,
+            });
+        }
+
+        let mut notifications = Vec::new();
+        loop {
+            let line = read_bounded_line(&mut self.stdout, MAX_BROKER_FRAME_BYTES)
+                .await
+                .context("read supervised MCP backend response")?
+                .context("supervised MCP backend closed stdout before responding")?;
+            let raw = line.trim_end_matches(['\r', '\n']);
+            let value: Value =
+                serde_json::from_str(raw).context("backend emitted non-JSON stdout")?;
+            if value.get("id") == Some(request_id) {
+                validate_backend_response(&value, request_id)?;
+                return Ok(BackendExchange {
+                    notifications,
+                    response: Some(value),
+                });
+            }
+            if value.get("id").is_none() && value.get("method").and_then(Value::as_str).is_some() {
+                notifications.push(value);
+                continue;
+            }
+            bail!(
+                "backend emitted an unexpected response or server request while a client request was pending"
+            );
+        }
+    }
+
+    pub(crate) async fn stop(mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.start_kill();
+        }
+        let _ = timeout(BACKEND_SHUTDOWN_TIMEOUT, self.child.wait()).await;
+    }
+}
+
+/// Returns `true` for generic shells, wrappers, and interpreters that must not
+/// be auto-derived as detached-daemon `/proc/<pid>/cmdline` markers.
+pub(crate) fn is_generic_wrapper_or_interpreter(name: &str) -> bool {
+    matches!(
+        name,
+        "sh" | "bash"
+            | "dash"
+            | "zsh"
+            | "env"
+            | "python"
+            | "python3"
+            | "node"
+            | "bun"
+            | "deno"
+            | "uv"
+            | "uvx"
+            | "npx"
+            | "proxychains"
+            | "proxychains4"
+            | "timeout"
+            | "nice"
+            | "nohup"
+            | "stdbuf"
+            | "setsid"
+            | "sudo"
+            | "doas"
+            | "strace"
+            | "perl"
+            | "ruby"
+            | "java"
+    ) || name.starts_with("python3.")
+        || name.starts_with("python2.")
+        || (name.starts_with("node")
+            && name[4..].bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            && name.len() > 4)
+}
+
+pub(crate) async fn send_signal_to_pid(pid: u32, signal: &str) -> bool {
+    let kill_bin = if Path::new("/bin/kill").is_file() {
+        "/bin/kill"
+    } else if Path::new("/usr/bin/kill").is_file() {
+        "/usr/bin/kill"
+    } else {
+        "kill"
+    };
+    Command::new(kill_bin)
+        .arg(signal)
+        .arg(pid.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .is_ok_and(|status| status.success())
+}
+
+pub(crate) fn read_bounded_pid_file(path: &Path) -> Option<u32> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() || metadata.len() > 64 {
+        return None;
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
+    raw.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .and_then(|line| line.parse::<u32>().ok())
+        .filter(|pid| *pid > 1 && *pid != std::process::id())
+}
+
+pub(crate) fn read_proc_stat_state_and_starttime(pid: u32) -> Option<(char, u64)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rparen = stat.rfind(')')?;
+    let rest = stat.get(rparen + 2..)?;
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    // Field 3 is `state`; field 22 is `starttime` -> 19 fields after `state` (index 18 in 0-based `fields` after state).
+    let starttime = fields.nth(18)?.parse::<u64>().ok()?;
+    Some((state, starttime))
+}
+
+/// Checks whether any NUL-delimited `argv` basename in `/proc/<pid>/cmdline`
+/// exactly matches one of the configured backend markers.
+pub fn cmdline_matches_markers(cmdline_bytes: &[u8], markers: &[String]) -> bool {
+    if cmdline_bytes.is_empty() || markers.is_empty() {
+        return false;
+    }
+    for arg_bytes in cmdline_bytes.split(|b| *b == 0) {
+        if arg_bytes.is_empty() {
+            continue;
+        }
+        let arg = String::from_utf8_lossy(arg_bytes);
+        if let Some(base) = Path::new(arg.as_ref()).file_name().and_then(|s| s.to_str())
+            && markers.iter().any(|marker| marker == base)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn inspect_proc_identity(pid: u32, markers: &[String]) -> Option<u64> {
+    let (state, starttime) = read_proc_stat_state_and_starttime(pid)?;
+    if state == 'Z' {
+        return None;
+    }
+    let cmdline_bytes = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    if !cmdline_matches_markers(&cmdline_bytes, markers) {
+        return None;
+    }
+    Some(starttime)
+}
+
+pub(crate) fn proc_matches_identity(pid: u32, expected_starttime: u64, markers: &[String]) -> bool {
+    let Some((state, starttime)) = read_proc_stat_state_and_starttime(pid) else {
+        return false;
+    };
+    if state == 'Z' || starttime != expected_starttime {
+        return false;
+    }
+    let Ok(cmdline_bytes) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    cmdline_matches_markers(&cmdline_bytes, markers)
+}

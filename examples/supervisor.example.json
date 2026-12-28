@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "backend": {
+    "executable": "/usr/local/bin/my-mcp-server",
+    "args": ["--stdio"],
+    "protocol_version": "2025-11-25",
+    "detached_daemon_pid_file": "/run/user/1000/my-mcp/daemon.lock",
+    "detached_daemon_markers": ["my-mcp-server"]
+  },
+  "environment": {
+    "clear": true,
+    "inherit": ["PATH", "HOME"],
+    "static": {
+      "MY_MCP_LOG_LEVEL": "info"
+    },
+    "dotenv": [
+      {
+        "path": "/etc/my-mcp/secrets.env",
+        "keys": ["API_TOKEN"]
+      }
+    ]
+  },
+  "exclusive_locks": ["/run/user/1000/my-mcp/session.lock"],
+  "policy": {
+    "deny_non_read_only_tools": false
+  },
+  "broker": {
+    "socket_path": "/run/user/1000/my-mcp/broker.sock",
+    "lock_path": "/run/user/1000/my-mcp/broker.lock",
+    "connect_timeout_ms": 10000,
+    "http_auth_token_file": "/etc/my-mcp/http-bearer.token"
+  }
+}
