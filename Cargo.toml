@@ -2,6 +2,7 @@
 name = "mcp-stdio-supervisor"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 license = "MIT"
 authors = ["Stranmor"]
 description = "Crash-resilient Rust stdio supervisor, shared Unix-socket broker, and loopback Streamable HTTP facade for stateful MCP backends"

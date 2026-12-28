@@ -134,7 +134,7 @@ async fn main() -> Result<()> {
     }
 }
 
-fn next_generation(path: &PathBuf) -> Result<u64> {
+fn next_generation(path: &std::path::Path) -> Result<u64> {
     let current = std::fs::read_to_string(path)
         .ok()
         .and_then(|raw| raw.trim().parse::<u64>().ok())

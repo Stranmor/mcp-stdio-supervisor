@@ -336,10 +336,9 @@ async fn cached_bootstrap_is_not_blocked_by_a_long_backend_call() -> Result<()> 
 
 #[tokio::test]
 async fn a_stalled_backend_call_is_bounded_and_the_next_call_uses_a_fresh_backend() -> Result<()> {
-    // Live defect 2026-11-04: one scheduled-file apply never returned, so every
-    // other client request (reads, probes, health) queued behind it silently for
-    // 17 minutes. A bounded exchange must answer with an error instead, and the
-    // wedged backend must be replaced rather than kept.
+    // Regression: when a backend exchange stalls indefinitely, every other
+    // client request (reads, probes, health) queues behind the runtime mutex.
+    // A bounded exchange must return an error and replace the wedged backend.
     let setup = test_config()?;
     let health_started = setup._temp.path().join("health-started");
     set_static_env(&setup.config, "FIXTURE_HEALTH_DELAY_MS", "600000")?;

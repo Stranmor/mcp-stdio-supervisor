@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, Semaphore};
 use tokio::time::{Instant, sleep, timeout};
 use tracing::{info, warn};
 use zeroize::Zeroizing;
@@ -35,6 +35,10 @@ const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
 const MAX_BROKER_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = MAX_BROKER_FRAME_BYTES;
+const MAX_CONCURRENT_HTTP_CONNECTIONS: usize = 64;
+const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const BROKER_FRAME_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const SUPERVISOR_BACKEND_ERROR: i32 = -32_080;
 const SUPERVISOR_POLICY_ERROR: i32 = -32_081;
 const SUPERVISOR_PROTOCOL_ERROR: i32 = -32_082;
@@ -686,26 +690,36 @@ impl Runtime {
         if self.state.initialized_notification.is_none() {
             self.state.initialized_notification = Some(initialized);
         }
-        if self.state.tools_list_response.is_none() {
-            let tools_id = self.allocate_backend_id();
-            let tools_request = json!({
-                "jsonrpc": "2.0",
-                "id": tools_id,
-                "method": "tools/list",
-                "params": {}
-            });
-            if let Ok(tools_exchange) = process
-                .exchange(&tools_request, RequestPolicy::READ_ONLY, &tools_id)
-                .await
-                && let Some(tools_response) = tools_exchange.response
-                && tools_response.get("error").is_none()
+        let tools_id = self.allocate_backend_id();
+        let tools_request = json!({
+            "jsonrpc": "2.0",
+            "id": tools_id,
+            "method": "tools/list",
+            "params": {}
+        });
+        match process
+            .exchange(&tools_request, RequestPolicy::READ_ONLY, &tools_id)
+            .await
+        {
+            Ok(tools_exchange)
+                if tools_exchange
+                    .response
+                    .as_ref()
+                    .is_some_and(|resp| resp.get("error").is_none()) =>
             {
+                let tools_response = tools_exchange.response.expect("checked above");
                 self.state.read_only_tools = read_only_tools(&tools_response);
                 self.state.tools_list_response = Some(tools_response);
                 info!(
                     count = self.state.read_only_tools.len(),
-                    "populated replay-safe MCP tool catalog during cold bootstrap"
+                    "refreshed replay-safe MCP tool catalog during backend bootstrap"
                 );
+            }
+            _ => {
+                // Fail closed on restart/upgrade if the refreshed catalog could not be fetched:
+                // never retain stale pre-restart read-only permissions.
+                self.state.read_only_tools.clear();
+                self.state.tools_list_response = None;
             }
         }
         Ok(())
@@ -757,15 +771,17 @@ impl Runtime {
             }
             if let Some(name) = Path::new(trimmed).file_name().and_then(|s| s.to_str())
                 && !name.is_empty()
-                && name != "proxychains4"
                 && !markers.iter().any(|m| m == name)
             {
                 markers.push(name.to_string());
             }
         };
 
-        for marker in &self.config.backend.detached_daemon_markers {
-            push_basename(marker);
+        if !self.config.backend.detached_daemon_markers.is_empty() {
+            for marker in &self.config.backend.detached_daemon_markers {
+                push_basename(marker);
+            }
+            return markers;
         }
         if let Some(exec) = self.config.backend.executable.to_str() {
             push_basename(exec);
@@ -780,40 +796,35 @@ impl Runtime {
 
     /// Terminates a wedged detached shared backend daemon (e.g. a background
     /// session daemon tracked via `daemon.lock`) after verifying
-    /// `/proc/<pid>/cmdline` against expected backend executable markers so an
-    /// unrelated recycled OS PID is never signalled.
+    /// `/proc/<pid>/cmdline` argv basenames and `/proc/<pid>/stat` start time
+    /// against expected backend executable markers so an unrelated recycled OS
+    /// PID is never signalled.
     async fn recycle_detached_daemon(&self) -> bool {
         let Some(pid_file) = self.detached_daemon_pid_file() else {
             return false;
         };
-        let Ok(raw) = std::fs::read_to_string(&pid_file) else {
-            return false;
-        };
-        let Some(pid) = raw
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .and_then(|line| line.parse::<u32>().ok())
-            .filter(|pid| *pid > 1 && *pid != std::process::id())
-        else {
-            return false;
-        };
-
-        let proc_dir = PathBuf::from(format!("/proc/{pid}"));
-        let cmdline_bytes = match std::fs::read(proc_dir.join("cmdline")) {
-            Ok(bytes) if !bytes.is_empty() => bytes,
-            _ => return false,
-        };
-        let cmdline = String::from_utf8_lossy(&cmdline_bytes);
         let markers = self.detached_daemon_markers();
-        if markers.is_empty() || !markers.iter().any(|marker| cmdline.contains(marker)) {
-            warn!(
-                detached_daemon_pid = pid,
-                pid_file = %pid_file.display(),
-                "refusing to signal detached daemon PID whose /proc cmdline does not match backend markers"
-            );
+        if markers.is_empty() {
             return false;
         }
+        let pid_file_for_read = pid_file.clone();
+        let markers_for_read = markers.clone();
+        let inspected = tokio::task::spawn_blocking(move || {
+            let pid = read_bounded_pid_file(&pid_file_for_read)?;
+            let proc_identity = inspect_proc_identity(pid, &markers_for_read)?;
+            Some((pid, proc_identity))
+        })
+        .await
+        .ok()
+        .flatten();
+
+        let Some((pid, original_starttime)) = inspected else {
+            warn!(
+                pid_file = %pid_file.display(),
+                "refusing to signal detached daemon PID: missing, non-regular file, or /proc cmdline does not match backend markers"
+            );
+            return false;
+        };
 
         warn!(
             detached_daemon_pid = pid,
@@ -830,10 +841,28 @@ impl Runtime {
             .await;
 
         let wait_deadline = Instant::now() + BACKEND_SHUTDOWN_TIMEOUT;
-        while proc_dir.exists() && Instant::now() < wait_deadline {
+        while Instant::now() < wait_deadline {
+            let markers_poll = markers.clone();
+            let still_same_live = tokio::task::spawn_blocking(move || {
+                proc_matches_identity(pid, original_starttime, &markers_poll)
+            })
+            .await
+            .unwrap_or(false);
+            if !still_same_live {
+                return true;
+            }
             sleep(Duration::from_millis(50)).await;
         }
-        if proc_dir.exists() {
+
+        // Re-verify process start time and cmdline before escalating to SIGKILL
+        // to prevent killing a recycled OS PID.
+        let markers_verify = markers.clone();
+        let still_same_live = tokio::task::spawn_blocking(move || {
+            proc_matches_identity(pid, original_starttime, &markers_verify)
+        })
+        .await
+        .unwrap_or(false);
+        if still_same_live {
             warn!(
                 detached_daemon_pid = pid,
                 pid_file = %pid_file.display(),
@@ -848,7 +877,16 @@ impl Runtime {
                 .status()
                 .await;
             let kill_deadline = Instant::now() + Duration::from_millis(500);
-            while proc_dir.exists() && Instant::now() < kill_deadline {
+            while Instant::now() < kill_deadline {
+                let markers_kill = markers.clone();
+                let alive = tokio::task::spawn_blocking(move || {
+                    proc_matches_identity(pid, original_starttime, &markers_kill)
+                })
+                .await
+                .unwrap_or(false);
+                if !alive {
+                    break;
+                }
                 sleep(Duration::from_millis(25)).await;
             }
         }
@@ -921,13 +959,11 @@ impl BrokerRuntime {
         }
         // Every client request is serialized behind this one backend, so an
         // exchange that never returns freezes the whole tooling surface: reads,
-        // probes and health checks queue behind it with no answer at all (live
-        // defect 2026-11-04, a scheduled-file apply held the backend for 17 min
-        // while callers read `applying` forever). A deadline turns silence into
-        // a transport error the caller can act on, and a backend that blew the
-        // deadline cannot serve anything else, so it (and any detached shared
-        // daemon it fronts) is replaced.
-        // A `tools/call` may have reached the provider before the deadline: the
+        // probes, and health checks queue behind it with no answer. A deadline
+        // turns silence into a transport error the caller can act on, and a
+        // backend that blew the deadline cannot serve anything else, so it (and
+        // any detached shared daemon it fronts) is replaced.
+        // A mutating call may have reached the backend before the deadline: the
         // backend is killed, so the effect can no longer be observed here. The
         // caller must be told the outcome is unproven and must not resend it as
         // if nothing had happened.
@@ -976,12 +1012,20 @@ impl BrokerRuntime {
         messages
     }
 
-    /// A `tools/call` is treated as mutating unless the cached catalog marks the
-    /// tool read-only: an unannotated tool may have an external effect, so the
-    /// safer wording wins when nothing is known about it.
+    /// Mirrors `classify_request` for deadline and timeout wording:
+    /// protocol read-only methods and notifications use the fast read-only
+    /// ceiling; `tools/call` is read-only iff the cached catalog explicitly
+    /// marks the tool read-only (`readOnlyHint` or `read_only_hint`); all
+    /// uncatalogued or custom methods fail closed as mutating.
     async fn is_mutating_call(&self, request: &Value) -> bool {
-        if request.get("method").and_then(Value::as_str) != Some("tools/call") {
+        let Some(method) = request.get("method").and_then(Value::as_str) else {
+            return true;
+        };
+        if method.starts_with("notifications/") || is_always_read_only_method(method) {
             return false;
+        }
+        if method != "tools/call" {
+            return true;
         }
         let name = request
             .pointer("/params/name")
@@ -998,9 +1042,7 @@ impl BrokerRuntime {
                     .iter()
                     .find(|tool| tool.get("name").and_then(Value::as_str) == Some(name))
             })
-            .and_then(|tool| tool.pointer("/annotations/readOnlyHint"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+            .is_some_and(tool_is_read_only);
         !read_only
     }
 
@@ -1157,6 +1199,12 @@ fn validate_config(config: &SupervisorConfig) -> Result<()> {
     if let Some(protocol_version) = &config.backend.protocol_version {
         validate_protocol_version(protocol_version)?;
     }
+    if let Some(pid_file) = &config.backend.detached_daemon_pid_file {
+        anyhow::ensure!(
+            pid_file.is_absolute(),
+            "backend detached_daemon_pid_file must be absolute"
+        );
+    }
     for key in &config.environment.inherit {
         validate_env_key(key)?;
     }
@@ -1203,6 +1251,7 @@ fn validate_config(config: &SupervisorConfig) -> Result<()> {
         if let Some(unit) = &broker.systemd_unit {
             anyhow::ensure!(
                 !unit.is_empty()
+                    && !unit.starts_with('-')
                     && unit.bytes().all(|byte| {
                         byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'@' | b'-')
                     }),
@@ -1263,6 +1312,10 @@ fn validate_private_source(path: &Path, label: &str) -> Result<()> {
         !metadata.file_type().is_symlink(),
         "{label} must not be a symlink"
     );
+    anyhow::ensure!(
+        metadata.mode() & 0o077 == 0,
+        "{label} must be owner-only (0600)"
+    );
     Ok(())
 }
 
@@ -1303,16 +1356,22 @@ fn validate_env_key(key: &str) -> Result<()> {
 }
 
 fn looks_secret_bearing(key: &str) -> bool {
-    [
+    let upper = key.to_ascii_uppercase();
+    if [
         "TOKEN",
         "SECRET",
         "PASSWORD",
+        "PASSWD",
         "API_HASH",
         "PRIVATE_KEY",
         "COOKIE",
     ]
     .iter()
-    .any(|marker| key.contains(marker))
+    .any(|marker| upper.contains(marker))
+    {
+        return true;
+    }
+    upper == "KEY" || upper.ends_with("_KEY") || upper == "HASH" || upper.ends_with("_HASH")
 }
 
 async fn resolve_environment(config: &EnvironmentConfig) -> Result<ResolvedEnvironment> {
@@ -1331,6 +1390,7 @@ async fn resolve_environment(config: &EnvironmentConfig) -> Result<ResolvedEnvir
         values.insert(key.clone(), Zeroizing::new(value.clone()));
     }
     for source in &config.dotenv {
+        validate_private_source(&source.path, "dotenv source")?;
         let selected = source.keys.iter().cloned().collect::<HashSet<_>>();
         let mut found = HashSet::new();
         for item in dotenvy::from_path_iter(&source.path)
@@ -1353,6 +1413,7 @@ async fn resolve_environment(config: &EnvironmentConfig) -> Result<ResolvedEnvir
         }
     }
     for source in &config.sops {
+        validate_private_source(&source.path, "SOPS source")?;
         let extraction = format!("[\"{}\"]", source.key);
         let output = Command::new("sops")
             .arg("--decrypt")
@@ -1483,6 +1544,7 @@ async fn run_broker_daemon(
     };
     let runtime = Arc::new(BrokerRuntime::new(config));
     info!(socket = %broker.socket_path.display(), "shared MCP broker is ready");
+    let http_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_HTTP_CONNECTIONS));
 
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .context("register SIGTERM handler")?;
@@ -1507,9 +1569,15 @@ async fn run_broker_daemon(
             } => {
                 if let Some((accepted, bound_port)) = accepted {
                     let (stream, peer) = accepted.context("accept HTTP client")?;
+                    let Ok(permit) = Arc::clone(&http_permits).try_acquire_owned() else {
+                        warn!(%peer, "HTTP concurrency limit reached; rejecting connection");
+                        drop(stream);
+                        continue;
+                    };
                     let runtime = Arc::clone(&runtime);
                     let http_auth_token = http_auth_token.clone();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         if let Err(error) =
                             handle_http_connection(stream, peer, bound_port, runtime, http_auth_token)
                                 .await
@@ -1537,23 +1605,34 @@ async fn run_broker_daemon(
     Ok(())
 }
 
+async fn read_bounded_line<R>(reader: &mut BufReader<R>, max_bytes: usize) -> Result<Option<String>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut raw = Vec::new();
+    let bytes = reader
+        .take((max_bytes + 1) as u64)
+        .read_until(b'\n', &mut raw)
+        .await?;
+    if bytes == 0 {
+        return Ok(None);
+    }
+    anyhow::ensure!(raw.len() <= max_bytes, "frame exceeds size limit");
+    let line = String::from_utf8(raw).context("frame is not valid UTF-8")?;
+    Ok(Some(line))
+}
+
 async fn handle_broker_connection(stream: UnixStream, runtime: Arc<BrokerRuntime>) -> Result<()> {
     let (read_half, write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
     let mut writer = BufWriter::new(write_half);
-    let mut line = String::new();
-    let bytes = reader
-        .read_line(&mut line)
-        .await
-        .context("read broker request")?;
-    anyhow::ensure!(
-        bytes > 0,
-        "broker client disconnected before sending a request"
-    );
-    anyhow::ensure!(
-        line.len() <= MAX_BROKER_FRAME_BYTES,
-        "broker request exceeds size limit"
-    );
+    let line = timeout(
+        BROKER_FRAME_READ_TIMEOUT,
+        read_bounded_line(&mut reader, MAX_BROKER_FRAME_BYTES),
+    )
+    .await
+    .context("broker request read timed out")??
+    .context("broker client disconnected before sending a request")?;
     let envelope: BrokerRequest = serde_json::from_str(line.trim_end_matches(['\r', '\n']))
         .context("parse broker request envelope")?;
     anyhow::ensure!(
@@ -1703,9 +1782,13 @@ fn validate_http_host(host: Option<&str>, bound_port: u16) -> std::result::Resul
 }
 
 /// Rejects cross-origin browser requests (`Origin` header present and not a
-/// strict loopback `http://127.0.0.1[:port]`, `http://localhost[:port]`, or
-/// `http://[::1][:port]` origin; `Origin: null` is also rejected).
-fn validate_http_origin(origin: Option<&str>) -> std::result::Result<(), HttpStatus> {
+/// strict loopback `http://127.0.0.1[:bound_port]`, `http://localhost[:bound_port]`,
+/// or `http://[::1][:bound_port]` origin; `Origin: null` and mismatched ports
+/// are also rejected).
+fn validate_http_origin(
+    origin: Option<&str>,
+    bound_port: u16,
+) -> std::result::Result<(), HttpStatus> {
     let Some(raw) = origin else {
         return Ok(());
     };
@@ -1722,11 +1805,15 @@ fn validate_http_origin(origin: Option<&str>) -> std::result::Result<(), HttpSta
     if authority.contains('/') {
         return Err(HttpStatus::Forbidden);
     }
-    if parse_loopback_host_port(authority).is_some() {
-        Ok(())
-    } else {
-        Err(HttpStatus::Forbidden)
+    let Some((_host, port)) = parse_loopback_host_port(authority) else {
+        return Err(HttpStatus::Forbidden);
+    };
+    if let Some(port) = port
+        && port != bound_port
+    {
+        return Err(HttpStatus::Forbidden);
     }
+    Ok(())
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -1774,10 +1861,19 @@ async fn handle_http_connection(
     let (read_half, write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
     let mut writer = BufWriter::new(write_half);
-    let head = match read_http_request_head(&mut reader).await {
-        Ok(head) => head,
-        Err(status) => {
+    let head = match timeout(
+        HTTP_HEADER_READ_TIMEOUT,
+        read_http_request_head(&mut reader),
+    )
+    .await
+    {
+        Ok(Ok(head)) => head,
+        Ok(Err(status)) => {
             write_http_response(&mut writer, status, None).await?;
+            return Ok(());
+        }
+        Err(_) => {
+            write_http_response(&mut writer, HttpStatus::BadRequest, None).await?;
             return Ok(());
         }
     };
@@ -1785,7 +1881,7 @@ async fn handle_http_connection(
         write_http_response(&mut writer, status, None).await?;
         return Ok(());
     }
-    if let Err(status) = validate_http_origin(head.origin.as_deref()) {
+    if let Err(status) = validate_http_origin(head.origin.as_deref(), bound_port) {
         write_http_response(&mut writer, status, None).await?;
         return Ok(());
     }
@@ -1836,8 +1932,15 @@ async fn handle_http_connection(
         write_http_response(&mut writer, HttpStatus::BadRequest, None).await?;
         return Ok(());
     }
-    let mut body = vec![0_u8; content_length];
-    if reader.read_exact(&mut body).await.is_err() {
+    let mut body = Vec::with_capacity(content_length.min(64 * 1024));
+    let read_res = timeout(
+        HTTP_BODY_READ_TIMEOUT,
+        (&mut reader)
+            .take(content_length as u64)
+            .read_to_end(&mut body),
+    )
+    .await;
+    if !matches!(read_res, Ok(Ok(_))) || body.len() != content_length {
         write_http_response(&mut writer, HttpStatus::BadRequest, None).await?;
         return Ok(());
     }
@@ -1934,7 +2037,6 @@ where
             continue;
         }
         let (name, value) = line.split_once(':').ok_or(HttpStatus::BadRequest)?;
-        let name = name.trim();
         if name.is_empty() || !name.bytes().all(is_http_token_byte) {
             return Err(HttpStatus::BadRequest);
         }
@@ -2036,7 +2138,7 @@ where
         status.reason()
     );
     if status == HttpStatus::MethodNotAllowed {
-        head.push_str("allow: POST, GET, DELETE\r\n");
+        head.push_str("allow: POST, DELETE\r\n");
     }
     if status == HttpStatus::Unauthorized {
         head.push_str("www-authenticate: Bearer realm=\"mcp-stdio-supervisor\"\r\n");
@@ -2186,19 +2288,10 @@ async fn broker_roundtrip_once(
     let mut writer = BufWriter::new(write_half);
     write_json_line(&mut writer, &serde_json::to_value(envelope)?).await?;
 
-    let mut line = String::new();
-    let bytes = reader
-        .read_line(&mut line)
+    let line = read_bounded_line(&mut reader, MAX_BROKER_FRAME_BYTES)
         .await
-        .context("read broker response")?;
-    anyhow::ensure!(
-        bytes > 0,
-        "broker closed the request connection before responding"
-    );
-    anyhow::ensure!(
-        line.len() <= MAX_BROKER_FRAME_BYTES,
-        "broker response exceeds size limit"
-    );
+        .context("read broker response")?
+        .context("broker closed the request connection before responding")?;
     serde_json::from_str(line.trim_end_matches(['\r', '\n']))
         .context("parse broker response envelope")
 }
@@ -2287,6 +2380,92 @@ fn validate_bootstrap(bootstrap: &ClientBootstrap) -> Result<()> {
     Ok(())
 }
 
+fn is_always_read_only_method(method: &str) -> bool {
+    matches!(
+        method,
+        "initialize"
+            | "tools/list"
+            | "ping"
+            | "resources/list"
+            | "resources/templates/list"
+            | "prompts/list"
+    )
+}
+
+fn tool_is_read_only(tool: &Value) -> bool {
+    tool.pointer("/annotations/readOnlyHint")
+        .or_else(|| tool.pointer("/annotations/read_only_hint"))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+fn read_bounded_pid_file(path: &Path) -> Option<u32> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() || metadata.len() > 64 {
+        return None;
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
+    raw.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .and_then(|line| line.parse::<u32>().ok())
+        .filter(|pid| *pid > 1 && *pid != std::process::id())
+}
+
+fn read_proc_stat_state_and_starttime(pid: u32) -> Option<(char, u64)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rparen = stat.rfind(')')?;
+    let rest = stat.get(rparen + 2..)?;
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    // Field 3 is `state`; field 22 is `starttime` -> 19 fields after `state` (index 18 in 0-based `fields` after state)
+    let starttime = fields.nth(18)?.parse::<u64>().ok()?;
+    Some((state, starttime))
+}
+
+fn cmdline_matches_markers(cmdline_bytes: &[u8], markers: &[String]) -> bool {
+    if cmdline_bytes.is_empty() || markers.is_empty() {
+        return false;
+    }
+    for arg_bytes in cmdline_bytes.split(|b| *b == 0) {
+        if arg_bytes.is_empty() {
+            continue;
+        }
+        let arg = String::from_utf8_lossy(arg_bytes);
+        if let Some(base) = Path::new(arg.as_ref()).file_name().and_then(|s| s.to_str())
+            && markers.iter().any(|marker| marker == base)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn inspect_proc_identity(pid: u32, markers: &[String]) -> Option<u64> {
+    let (state, starttime) = read_proc_stat_state_and_starttime(pid)?;
+    if state == 'Z' {
+        return None;
+    }
+    let cmdline_bytes = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    if !cmdline_matches_markers(&cmdline_bytes, markers) {
+        return None;
+    }
+    Some(starttime)
+}
+
+fn proc_matches_identity(pid: u32, expected_starttime: u64, markers: &[String]) -> bool {
+    let Some((state, starttime)) = read_proc_stat_state_and_starttime(pid) else {
+        return false;
+    };
+    if state == 'Z' || starttime != expected_starttime {
+        return false;
+    }
+    let Ok(cmdline_bytes) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    cmdline_matches_markers(&cmdline_bytes, markers)
+}
+
 fn classify_request(request: &ParsedRequest, state: &ProtocolState) -> RequestPolicy {
     if request.method == "notifications/initialized" {
         return RequestPolicy::REPLAYABLE_NOTIFICATION;
@@ -2294,10 +2473,7 @@ fn classify_request(request: &ParsedRequest, state: &ProtocolState) -> RequestPo
     if request.method.starts_with("notifications/") {
         return RequestPolicy::NON_REPLAYABLE_NOTIFICATION;
     }
-    if matches!(
-        request.method.as_str(),
-        "initialize" | "tools/list" | "ping"
-    ) {
+    if is_always_read_only_method(&request.method) {
         return RequestPolicy::READ_ONLY;
     }
     if request.method == "tools/call"
@@ -2364,12 +2540,7 @@ fn read_only_tools(response: &Value) -> HashSet<String> {
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|tool| {
-            tool.pointer("/annotations/readOnlyHint")
-                .or_else(|| tool.pointer("/annotations/read_only_hint"))
-                .and_then(Value::as_bool)
-                == Some(true)
-        })
+        .filter(|tool| tool_is_read_only(tool))
         .filter_map(|tool| tool.get("name").and_then(Value::as_str).map(str::to_owned))
         .collect()
 }
@@ -2515,10 +2686,59 @@ mod tests {
     }
 
     #[test]
+    fn protocol_read_only_methods_and_custom_mutating_methods_classify_consistently() {
+        let state = ProtocolState::default();
+        for ro in [
+            "initialize",
+            "tools/list",
+            "ping",
+            "resources/list",
+            "resources/templates/list",
+            "prompts/list",
+        ] {
+            let req = ParsedRequest {
+                id: json!(1),
+                method: ro.into(),
+                tool_name: None,
+            };
+            assert_eq!(
+                classify_request(&req, &state),
+                RequestPolicy::READ_ONLY,
+                "{ro}"
+            );
+        }
+        let custom = ParsedRequest {
+            id: json!(2),
+            method: "custom/mutate".into(),
+            tool_name: None,
+        };
+        assert_eq!(classify_request(&custom, &state), RequestPolicy::MUTATING);
+    }
+
+    #[test]
     fn static_secret_values_are_rejected() {
-        assert!(looks_secret_bearing("MCP_APPROVAL_BOT_TOKEN"));
-        assert!(looks_secret_bearing("SERVICE_API_HASH"));
-        assert!(!looks_secret_bearing("MCP_APPROVAL_CHAT_ID"));
+        for secret_key in [
+            "SERVICE_BOT_TOKEN",
+            "SERVICE_API_HASH",
+            "OPENAI_API_KEY",
+            "API_KEY",
+            "MASTER_KEY",
+            "SIGNING_SECRET",
+            "DB_PASSWORD",
+            "SESSION_COOKIE",
+            "AUTH_HASH",
+        ] {
+            assert!(
+                looks_secret_bearing(secret_key),
+                "expected {secret_key} to be rejected"
+            );
+        }
+        for safe_key in ["SERVICE_LOG_LEVEL", "SERVICE_CHAT_ID", "SERVICE_TIMEOUT_MS"] {
+            assert!(
+                !looks_secret_bearing(safe_key),
+                "expected {safe_key} to be allowed"
+            );
+        }
     }
 
     #[test]
@@ -2577,17 +2797,12 @@ mod tests {
     }
 
     #[test]
-    fn detached_daemon_pid_file_and_markers_extract_configured_and_wrapper_targets() {
-        let runtime = Runtime::new(SupervisorConfig {
+    fn detached_daemon_explicit_markers_override_derived_executable_and_args() {
+        let explicit = Runtime::new(SupervisorConfig {
             version: CONFIG_VERSION,
             backend: BackendConfig {
-                executable: PathBuf::from("/usr/bin/proxychains4"),
-                args: vec![
-                    "-q".into(),
-                    "-f".into(),
-                    "/tmp/proxychains.conf".into(),
-                    "/opt/mcp-servers/example-mcp".into(),
-                ],
+                executable: PathBuf::from("/usr/bin/python3"),
+                args: vec!["/opt/mcp-servers/shim.py".into()],
                 cwd: None,
                 protocol_version: None,
                 detached_daemon_pid_file: Some(PathBuf::from(
@@ -2603,11 +2818,51 @@ mod tests {
             broker: None,
         });
         assert_eq!(
-            runtime.detached_daemon_pid_file(),
+            explicit.detached_daemon_pid_file(),
             Some(PathBuf::from("/run/user/1000/example-mcp/daemon.lock"))
         );
-        let markers = runtime.detached_daemon_markers();
-        assert_eq!(markers, vec!["example-mcp".to_string()]);
+        assert_eq!(
+            explicit.detached_daemon_markers(),
+            vec!["example-mcp".to_string()]
+        );
+        assert!(cmdline_matches_markers(
+            b"/opt/mcp-servers/example-mcp\0--daemon\0",
+            &explicit.detached_daemon_markers()
+        ));
+        assert!(!cmdline_matches_markers(
+            b"/usr/bin/python3\0/tmp/unrelated.py\0",
+            &explicit.detached_daemon_markers()
+        ));
+        assert!(!cmdline_matches_markers(
+            b"/usr/bin/cat\0/var/log/example-mcp.log\0",
+            &explicit.detached_daemon_markers()
+        ));
+    }
+
+    #[tokio::test]
+    async fn dotenv_secret_source_requires_0600_and_resolves_selected_keys() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let env_path = dir.path().join("secrets.env");
+        std::fs::write(&env_path, "API_TOKEN=super-secret-value\nIGNORED_KEY=abc\n").unwrap();
+        std::fs::set_permissions(&env_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            validate_private_source(&env_path, "dotenv source").is_err(),
+            "world-readable dotenv file must be rejected"
+        );
+        std::fs::set_permissions(&env_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        validate_private_source(&env_path, "dotenv source").unwrap();
+        let resolved = resolve_environment(&EnvironmentConfig {
+            dotenv: vec![DotenvSource {
+                path: env_path,
+                keys: vec!["API_TOKEN".into()],
+            }],
+            ..EnvironmentConfig::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(resolved.0.len(), 1);
+        assert_eq!(resolved.0[0].0, "API_TOKEN");
+        assert_eq!(resolved.0[0].1.as_str(), "super-secret-value");
     }
 
     #[test]
@@ -2660,18 +2915,18 @@ mod tests {
     }
 
     #[test]
-    fn http_origin_guard_rejects_external_and_null_origins() {
-        assert_eq!(validate_http_origin(None), Ok(()));
+    fn http_origin_guard_rejects_external_null_and_cross_port_origins() {
+        assert_eq!(validate_http_origin(None, 9723), Ok(()));
         for ok_origin in [
             "http://127.0.0.1",
             "http://127.0.0.1:9723",
             "http://localhost",
-            "http://LOCALHOST:3000",
+            "http://LOCALHOST:9723",
             "http://[::1]",
             "http://[::1]:9723",
         ] {
             assert_eq!(
-                validate_http_origin(Some(ok_origin)),
+                validate_http_origin(Some(ok_origin), 9723),
                 Ok(()),
                 "expected loopback Origin {ok_origin} to be accepted"
             );
@@ -2679,6 +2934,8 @@ mod tests {
         for bad_origin in [
             "",
             "null",
+            "http://localhost:3000",
+            "http://127.0.0.1:9724",
             "https://evil.example",
             "http://evil.example",
             "http://evil.example:9723",
@@ -2691,7 +2948,7 @@ mod tests {
             "file:///etc/passwd",
         ] {
             assert_eq!(
-                validate_http_origin(Some(bad_origin)),
+                validate_http_origin(Some(bad_origin), 9723),
                 Err(HttpStatus::Forbidden),
                 "expected Origin {bad_origin:?} to be rejected with 403"
             );
@@ -2778,13 +3035,29 @@ mod tests {
                 label in "[a-z][a-z0-9-]{0,12}",
                 tld in "[a-z]{2,8}",
                 port in proptest::option::of(1u16..=65535u16),
+                bound_port in 1u16..=65535u16,
             ) {
                 let authority = match port {
                     Some(p) => format!("{label}.{tld}:{p}"),
                     None => format!("{label}.{tld}"),
                 };
                 let origin = format!("{scheme}://{authority}");
-                prop_assert_eq!(validate_http_origin(Some(&origin)), Err(HttpStatus::Forbidden));
+                prop_assert_eq!(validate_http_origin(Some(&origin), bound_port), Err(HttpStatus::Forbidden));
+            }
+
+            #[test]
+            fn pbt_http_head_parser_fails_closed_on_arbitrary_bytes(
+                raw in proptest::collection::vec(any::<u8>(), 0..512),
+            ) {
+                let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+                let res = rt.block_on(async {
+                    let mut reader = BufReader::new(raw.as_slice());
+                    read_http_request_head(&mut reader).await
+                });
+                // Arbitrary random bytes must never panic; if parsed as Ok, invariants must hold.
+                if let Ok(head) = res {
+                    prop_assert!(head.target.starts_with('/'));
+                }
             }
 
             #[test]

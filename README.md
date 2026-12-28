@@ -25,10 +25,10 @@ Most MCP servers speak JSON-RPC over `stdio` and assume a single long-lived pare
 - **Dual-deadline recycling + PID-verified detached daemon recovery:** Fast ceiling for read-only calls (default `45s`, configurable via `MCP_SUPERVISOR_READ_ONLY_DEADLINE_SECS`) vs. mutating ceiling (default `240s`, `MCP_SUPERVISOR_REQUEST_DEADLINE_SECS`). Optional `detached_daemon_pid_file` lets the supervisor recycle a wedged detached backend daemon **only after verifying `/proc/<pid>/cmdline`** against configured executable markers so a recycled OS PID is never signalled.
 - **Hardened loopback-only Streamable HTTP (`POST /mcp`):** `--daemon --http 127.0.0.1:<port>` exposes the same shared backend over stateless HTTP/1.1 with:
   - Fail-closed loopback-only bind validation (`127.0.0.0/8` or `::1` only).
-  - Strict `Host` header validation against DNS rebinding (`127.0.0.1`, `localhost`, `[::1]` with matching port).
-  - Optional `0600` static Bearer token file (`--http-auth-token-file` or `broker.http_auth_token_file`) with constant-time comparison.
-  - Strict HTTP/1.1 parser rejecting `Transfer-Encoding: chunked`, duplicate/non-numeric `Content-Length`, batches, malformed headers, and frames over `64 MiB`.
-- **In-memory secret resolution (`zeroize`):** Supports clean environment isolation (`clear: true`), explicit env inheritance, exact `dotenv` keys, and `sops` decryption into `zeroize::Zeroizing<String>` buffers—rejecting secret-looking keys placed in static JSON config.
+  - Strict `Host` and `Origin` header validation against DNS rebinding and cross-port loopback requests (`127.0.0.1`, `localhost`, `[::1]` with matching port).
+  - Optional `0600` static Bearer token file (`--http-auth-token-file` or `broker.http_auth_token_file`) with constant-time comparison. **Security note:** without `--http-auth-token-file`, any local process on the loopback interface can invoke tools; on multi-user hosts always enable Bearer auth.
+  - Strict HTTP/1.1 parser with bounded concurrency (`64`), header/body read timeouts (`10s`/`30s`), streaming bounded reads (no upfront 64 MiB allocation), and rejection of `Transfer-Encoding: chunked`, duplicate/non-numeric `Content-Length`, batches, malformed headers, and frames over `64 MiB`.
+- **In-memory secret resolution (`zeroize`):** Supports clean environment isolation (`clear: true`), explicit env inheritance, owner-only (`0600`) `dotenv` keys, and `sops` decryption into `zeroize::Zeroizing<String>` buffers—rejecting secret-looking keys (`*_TOKEN`, `*_SECRET`, `*_KEY`, `*_PASSWORD`, `*_HASH`, `*_COOKIE`) placed in static JSON config.
 - **Bounded graceful shutdown:** `SIGTERM`/`SIGINT` enforces a hard 5-second shutdown deadline and reaps abandoned child processes cleanly so service managers never hang in `stop-sigterm`.
 
 ## Architecture Overview
@@ -54,7 +54,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for wire framing, HTTP/1.1 contract detai
 
 ### Build & Test
 
-Requires Rust `1.85+` (Edition 2024) on Linux/Unix.
+Requires Rust `1.88+` (Edition 2024) on Linux/Unix.
 
 ```bash
 cargo test --locked
@@ -126,8 +126,8 @@ mcp-stdio-supervisor --config supervisor.json --client
 
 The test suite exercises real child processes (`mcp-stdio-supervisor-fixture`), Unix sockets, loopback TCP, `SIGTERM` reaping, and property-based tests (`proptest`):
 
-- `src/main.rs` unit + `proptest` tests: secret-name guard, loopback/Host validation, HTTP parser fuzzing, protocol-version normalization, read-only classification.
-- `tests/recovery.rs`: transparent backend crash recovery, read-only replay-once, mutation unknown-outcome protection, `deny_non_read_only_tools` fail-closed enforcement, `sops`/dotenv secret handling.
+- `src/main.rs` unit + `proptest` tests: secret-name guard (`*_KEY`/`*_HASH`/`*_TOKEN`/`*_SECRET`), `0600` `dotenv` resolution & rejection, loopback `Host`/`Origin`/Bearer guards, arbitrary-byte HTTP head parser `proptest`, protocol-version normalization, read-only method & tool classification, and explicit detached-daemon marker isolation.
+- `tests/recovery.rs`: transparent backend crash recovery, read-only replay-once, mutation unknown-outcome protection, and `deny_non_read_only_tools` fail-closed enforcement.
 - `tests/broker.rs`: multi-client serialization, lock-free control-plane cache during slow tool calls, daemon generation reconnect, strict cold-start auto-bootstrap, bounded `SIGTERM` shutdown, and `/proc/<pid>/cmdline`-guarded detached daemon recycling.
 - `tests/http.rs`: strict HTTP/1.1 framing, DNS rebinding `Host` rejections, `0600` Bearer auth enforcement, `405`/`204`/`404` contract, chunked/batch/oversized rejection, and concurrent client isolation.
 
