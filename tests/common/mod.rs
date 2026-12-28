@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
@@ -10,18 +10,18 @@ pub fn fixture_bin() -> PathBuf {
     static FIXTURE_PATH: OnceLock<PathBuf> = OnceLock::new();
     FIXTURE_PATH
         .get_or_init(|| {
-            let current_exe =
-                std::env::current_exe().expect("resolve current test executable path");
-            // Layout: <target_root>[/<triple>]/<profile>/deps/<test-binary>
-            let profile_dir = current_exe
+            // `CARGO_BIN_EXE_*` always points to the final artifact directory
+            // (`<target_dir>[/<triple>]/<profile>/mcp-stdio-supervisor`), even on
+            // Cargo 1.98+ where integration test binaries live in a separate build-dir.
+            let supervisor_bin = PathBuf::from(env!("CARGO_BIN_EXE_mcp-stdio-supervisor"));
+            let profile_dir = supervisor_bin
                 .parent()
-                .and_then(|deps| deps.parent())
-                .expect("resolve cargo profile directory from test binary");
+                .expect("resolve cargo profile directory from supervisor binary");
             let bin_name = format!(
                 "mcp-stdio-supervisor-fixture{}",
                 std::env::consts::EXE_SUFFIX
             );
-            let fixture_path = profile_dir.join("examples").join(bin_name);
+            let fixture_path = profile_dir.join("examples").join(&bin_name);
             let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
             let fixture_src = manifest_dir.join("examples").join("fixture.rs");
 
@@ -50,10 +50,8 @@ pub fn fixture_bin() -> PathBuf {
                     cmd.arg("--release");
                 }
                 if let Some(triple_dir) = profile_dir.parent() {
-                    let is_triple_subdir = !triple_dir.join(".rustc_info.json").exists()
-                        && triple_dir
-                            .parent()
-                            .is_some_and(|root| root.join(".rustc_info.json").exists());
+                    let is_triple_subdir = !is_target_root(triple_dir)
+                        && triple_dir.parent().is_some_and(is_target_root);
                     if is_triple_subdir && let Some(triple) = triple_dir.file_name() {
                         cmd.arg("--target").arg(triple);
                     }
@@ -74,4 +72,8 @@ pub fn fixture_bin() -> PathBuf {
             fixture_path
         })
         .clone()
+}
+
+fn is_target_root(dir: &Path) -> bool {
+    dir.join("CACHEDIR.TAG").exists() || dir.join(".rustc_info.json").exists()
 }
