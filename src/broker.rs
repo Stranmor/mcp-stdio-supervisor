@@ -862,6 +862,8 @@ mod tests {
 
     #[tokio::test]
     async fn broker_signal_shutdown_preempts_detached_daemon_recycle_without_sigkill() {
+        use tokio::io::AsyncBufReadExt;
+
         let dir = tempfile::tempdir().expect("tempdir");
         // Spawn a child that traps and ignores SIGTERM and announces readiness before sleeping,
         // guaranteeing SIG_IGN is installed before recycle_detached_daemon sends SIGTERM.
