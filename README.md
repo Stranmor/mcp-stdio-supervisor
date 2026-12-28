@@ -60,7 +60,19 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for wire framing, HTTP/1.1 contract detai
 
 ## Quickstart
 
-### Build & Test
+### Prebuilt Binary (Linux `x86_64` static musl)
+
+Download and verify the self-contained static binary from [GitHub Releases](https://github.com/Stranmor/mcp-stdio-supervisor/releases):
+
+```bash
+curl -fsSLO https://github.com/Stranmor/mcp-stdio-supervisor/releases/download/v0.1.0/mcp-stdio-supervisor-v0.1.0-x86_64-unknown-linux-musl.tar.gz
+curl -fsSLO https://github.com/Stranmor/mcp-stdio-supervisor/releases/download/v0.1.0/SHA256SUMS
+sha256sum -c SHA256SUMS
+tar -xzf mcp-stdio-supervisor-v0.1.0-x86_64-unknown-linux-musl.tar.gz
+./mcp-stdio-supervisor-v0.1.0-x86_64-unknown-linux-musl/mcp-stdio-supervisor --help
+```
+
+### Build & Test from Source
 
 Requires Rust `1.88+` (Edition 2024) on **Linux** (detached-daemon recycling inspects `/proc/<pid>/{stat,cmdline}`).
 
