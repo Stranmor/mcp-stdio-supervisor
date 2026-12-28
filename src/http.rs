@@ -360,7 +360,7 @@ where
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_http_connection_with_timeouts<R, W>(
-    mut reader: &mut BufReader<R>,
+    reader: &mut BufReader<R>,
     writer: &mut BufWriter<W>,
     bound_port: u16,
     runtime: Arc<BrokerRuntime>,

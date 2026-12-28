@@ -631,7 +631,7 @@ async fn run_bounded_sops(
         Err(_) => {
             let _ = child.start_kill();
             let _ = child.wait().await;
-            bail!(
+            anyhow::bail!(
                 "SOPS timed out after {}s while resolving {} from {}",
                 sops_timeout.as_secs(),
                 source.key,
