@@ -13,6 +13,8 @@ async fn main() -> Result<()> {
     let generation = next_generation(&generation_file)?;
     let crash_first_health = std::env::var("FIXTURE_CRASH_ON_FIRST_HEALTH").as_deref() == Ok("1");
     let crash_mutation = std::env::var("FIXTURE_CRASH_ON_MUTATION").as_deref() == Ok("1");
+    let drop_health_ro_on_gen2 =
+        std::env::var("FIXTURE_DROP_HEALTH_READ_ONLY_ON_GEN2").as_deref() == Ok("1");
     let require_initialize = std::env::var("FIXTURE_REQUIRE_INITIALIZE").as_deref() == Ok("1");
     let negotiate_protocol_version = std::env::var("FIXTURE_NEGOTIATE_PROTOCOL_VERSION").ok();
     let initialized_count_file =
@@ -112,7 +114,7 @@ async fn main() -> Result<()> {
                 "serverInfo":{"name":"supervisor-fixture","version":"1"}
             }),
             "tools/list" => json!({"tools":[
-                {"name":"health","description":"read","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},
+                {"name":"health","description":"read","inputSchema":{"type":"object"},"annotations":{"readOnlyHint": !(drop_health_ro_on_gen2 && generation >= 2)}},
                 {"name":"mutate","description":"write","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}}
             ]}),
             "tools/call" => {

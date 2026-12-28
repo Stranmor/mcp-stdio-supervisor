@@ -23,7 +23,7 @@ Recovery behavior:
 - **Read-only failure:** Supervisor restarts the backend, replays the cached `initialize` + `notifications/initialized` + `tools/list` bootstrap sequence, and retries the read-only request **at most once**.
 - **Mutating failure:** Supervisor restarts the backend (preserving the client's transport) and returns JSON-RPC error `-32080` (`SUPERVISOR_BACKEND_ERROR`) with an explicit message that the mutation outcome is unknown and was not replayed.
 
-## 3. Lock-Free Control-Plane Cache
+## 3. Non-Blocking Control-Plane Cache (`RwLock`)
 
 The broker stores two synchronized structures:
 - `runtime: tokio::sync::Mutex<Runtime>` — serializes actual backend stdin/stdout exchanges so concurrent clients cannot interleave JSON-RPC frames or corrupt backend state.

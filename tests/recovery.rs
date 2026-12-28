@@ -206,3 +206,140 @@ async fn read_only_cutover_blocks_unadvertised_mutations_without_closing_transpo
     assert!(client.child.try_wait()?.is_none());
     Ok(())
 }
+
+#[tokio::test]
+async fn backend_crash_invalidates_stale_read_only_catalog_on_gen2_restart() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let config_path = temp.path().join("supervisor.json");
+    let generation_file = temp.path().join("generation");
+    let config = json!({
+        "version": 1,
+        "backend": {
+            "executable": env!("CARGO_BIN_EXE_mcp-stdio-supervisor-fixture"),
+            "args": []
+        },
+        "environment": {
+            "clear": true,
+            "static": {
+                "FIXTURE_GENERATION_FILE": generation_file,
+                "FIXTURE_CRASH_ON_FIRST_HEALTH": "1",
+                "FIXTURE_DROP_HEALTH_READ_ONLY_ON_GEN2": "1"
+            }
+        },
+        "policy": {"deny_non_read_only_tools": true}
+    });
+    std::fs::write(&config_path, serde_json::to_vec_pretty(&config)?)?;
+    std::fs::set_permissions(
+        &config_path,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )?;
+
+    let mut client = Client::spawn(&config_path).await?;
+    client
+        .request(json!({
+            "jsonrpc":"2.0","id":1,"method":"initialize",
+            "params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}
+        }))
+        .await?;
+    client
+        .notify(json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}}))
+        .await?;
+    client
+        .request(json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}))
+        .await?;
+
+    // On gen 1, `health` is readOnlyHint=true and crashes mid-flight.
+    // On gen 2 restart, `tools/list` drops readOnlyHint from `health`.
+    // The supervisor MUST NOT replay `health` on gen 2 and MUST reject it fail-closed (-32081).
+    let replay_blocked = client
+        .request(json!({
+            "jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"health","arguments":{}}
+        }))
+        .await?;
+    assert_eq!(
+        replay_blocked
+            .pointer("/error/code")
+            .and_then(Value::as_i64),
+        Some(-32_081),
+        "gen-2 revocation of readOnlyHint must block replay fail-closed: {replay_blocked}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn direct_stdio_sigterm_bounds_shutdown_during_in_flight_stalled_request() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let config_path = temp.path().join("supervisor.json");
+    let generation_file = temp.path().join("generation");
+    let started_file = temp.path().join("health_started");
+    let pid_file = temp.path().join("backend_pid");
+    let config = json!({
+        "version": 1,
+        "backend": {
+            "executable": env!("CARGO_BIN_EXE_mcp-stdio-supervisor-fixture"),
+            "args": []
+        },
+        "environment": {
+            "clear": true,
+            "static": {
+                "FIXTURE_GENERATION_FILE": generation_file,
+                "FIXTURE_HEALTH_DELAY_MS": "60000",
+                "FIXTURE_HEALTH_STARTED_FILE": started_file,
+                "FIXTURE_PID_FILE": pid_file
+            }
+        }
+    });
+    std::fs::write(&config_path, serde_json::to_vec_pretty(&config)?)?;
+    std::fs::set_permissions(
+        &config_path,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )?;
+
+    let mut client = Client::spawn(&config_path).await?;
+    client
+        .request(json!({
+            "jsonrpc":"2.0","id":1,"method":"initialize",
+            "params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}
+        }))
+        .await?;
+    client
+        .notify(json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}}))
+        .await?;
+    // Kick off a 60s stalled request in direct stdio mode
+    client
+        .notify(json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"health","arguments":{}}
+        }))
+        .await?;
+
+    let wait_start = tokio::time::Instant::now();
+    while !started_file.exists() && wait_start.elapsed() < Duration::from_secs(3) {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        started_file.exists(),
+        "fixture must enter stalled health call"
+    );
+
+    let sup_pid = client.child.id().context("supervisor pid")?;
+    let term_start = tokio::time::Instant::now();
+    let status = Command::new("kill")
+        .arg("-TERM")
+        .arg(sup_pid.to_string())
+        .status()
+        .await?;
+    assert!(status.success(), "SIGTERM delivery failed");
+
+    let exit = timeout(Duration::from_secs(4), client.child.wait())
+        .await
+        .context("direct stdio supervisor did not exit within bounded SIGTERM window")??;
+    assert!(
+        exit.success(),
+        "direct stdio supervisor should exit cleanly on SIGTERM, got {exit:?}"
+    );
+    assert!(
+        term_start.elapsed() < Duration::from_secs(4),
+        "SIGTERM must preempt in-flight 60s backend call immediately"
+    );
+    Ok(())
+}

@@ -520,10 +520,11 @@ impl Runtime {
             }
         }
 
-        let policy = classify_request(&parsed, &self.state);
+        let mut policy = classify_request(&parsed, &self.state);
         if self.config.policy.deny_non_read_only_tools
             && parsed.method == "tools/call"
             && !policy.replay_safe
+            && self.backend.is_some()
         {
             return vec![json_rpc_error_value(
                 &parsed.id,
@@ -532,8 +533,9 @@ impl Runtime {
             )];
         }
 
-        let max_attempts = if policy.replay_safe { 2 } else { 1 };
-        for attempt in 0..max_attempts {
+        let mut max_attempts = if policy.replay_safe { 2 } else { 1 };
+        let mut attempt = 0;
+        while attempt < max_attempts {
             if self.backend.is_none() {
                 let replay_bootstrap = parsed.method != "initialize";
                 if let Err(error) = self.start_backend(replay_bootstrap, None).await {
@@ -545,29 +547,30 @@ impl Runtime {
                         error = %error,
                         "MCP backend failed to start; preserving client transport"
                     );
+                    attempt += 1;
                     continue;
                 }
-                if attempt > 0 {
-                    // Re-evaluate permissions against the newly bootstrapped
-                    // backend generation before replaying a tools/call.
-                    let refreshed_policy = classify_request(&parsed, &self.state);
-                    if self.config.policy.deny_non_read_only_tools
-                        && parsed.method == "tools/call"
-                        && !refreshed_policy.replay_safe
-                    {
-                        return vec![json_rpc_error_value(
-                            &parsed.id,
-                            SUPERVISOR_POLICY_ERROR,
-                            "After backend restart, the requested tool is no longer advertised as read-only and was blocked.",
-                        )];
-                    }
-                    if !refreshed_policy.replay_safe {
-                        return vec![json_rpc_error_value(
-                            &parsed.id,
-                            SUPERVISOR_BACKEND_ERROR,
-                            "The MCP backend restarted, and the tool is no longer verified as read-only in the new catalog; the request was not replayed.",
-                        )];
-                    }
+                // Always re-evaluate permissions against the newly bootstrapped
+                // backend generation (for BOTH attempt == 0 and attempt > 0) so
+                // stale pre-crash read-only grants can never survive into gen N+1.
+                policy = classify_request(&parsed, &self.state);
+                max_attempts = if policy.replay_safe { 2 } else { 1 };
+                if self.config.policy.deny_non_read_only_tools
+                    && parsed.method == "tools/call"
+                    && !policy.replay_safe
+                {
+                    return vec![json_rpc_error_value(
+                        &parsed.id,
+                        SUPERVISOR_POLICY_ERROR,
+                        "After backend restart, the requested tool is no longer advertised as read-only and was blocked.",
+                    )];
+                }
+                if attempt > 0 && !policy.replay_safe {
+                    return vec![json_rpc_error_value(
+                        &parsed.id,
+                        SUPERVISOR_BACKEND_ERROR,
+                        "The MCP backend restarted, and the tool is no longer verified as read-only in the new catalog; the request was not replayed.",
+                    )];
                 }
             }
             match self.exchange_once(&backend_request, &parsed, policy).await {
@@ -606,8 +609,13 @@ impl Runtime {
                     if let Some(process) = self.backend.take() {
                         process.stop().await;
                     }
+                    // Fail closed immediately on crash: never keep pre-crash tool
+                    // catalog or read-only grants cached while backend is dead.
+                    self.state.read_only_tools.clear();
+                    self.state.tools_list_response = None;
                 }
             }
+            attempt += 1;
         }
 
         if policy.expects_response {
@@ -674,6 +682,11 @@ impl Runtime {
         process: &mut BackendProcess,
         client_initialized: Option<&Value>,
     ) -> Result<()> {
+        // Clear any prior generation's tool catalog before bootstrap begins so
+        // an early failure in `initialize` or `notifications/initialized` still
+        // leaves permissions fail-closed.
+        self.state.read_only_tools.clear();
+        self.state.tools_list_response = None;
         let initialize = self.state.initialize_request.clone().unwrap_or_else(|| {
             let protocol_version = self
                 .config
@@ -899,7 +912,7 @@ impl Runtime {
                 proc_matches_identity(pid, original_starttime, &markers_poll)
             })
             .await
-            .unwrap_or(false);
+            .unwrap_or(true);
             if !still_same_live {
                 return true;
             }
@@ -913,7 +926,7 @@ impl Runtime {
             proc_matches_identity(pid, original_starttime, &markers_verify)
         })
         .await
-        .unwrap_or(false);
+        .unwrap_or(true);
         if still_same_live {
             warn!(
                 detached_daemon_pid = pid,
@@ -935,7 +948,7 @@ impl Runtime {
                     proc_matches_identity(pid, original_starttime, &markers_kill)
                 })
                 .await
-                .unwrap_or(false);
+                .unwrap_or(true);
                 if !alive {
                     return true;
                 }
@@ -1551,7 +1564,20 @@ async fn run_direct_stdio(config: SupervisorConfig) -> Result<()> {
         } else {
             read_only_request_deadline_secs()
         });
-        let messages = match timeout(deadline, runtime.handle(request)).await {
+        let outcome = tokio::select! {
+            _ = terminate.recv() => {
+                info!("SIGTERM received during in-flight direct stdio request; stopping backend");
+                let _ = timeout(SHUTDOWN_DEADLINE, runtime.stop()).await;
+                return Ok(());
+            }
+            _ = interrupt.recv() => {
+                info!("SIGINT received during in-flight direct stdio request; stopping backend");
+                let _ = timeout(SHUTDOWN_DEADLINE, runtime.stop()).await;
+                return Ok(());
+            }
+            res = timeout(deadline, runtime.handle(request)) => res,
+        };
+        let messages = match outcome {
             Ok(messages) => messages,
             Err(_) => {
                 warn!(
@@ -2543,13 +2569,26 @@ fn is_generic_wrapper_or_interpreter(name: &str) -> bool {
             | "bun"
             | "deno"
             | "uv"
+            | "uvx"
             | "npx"
+            | "proxychains"
             | "proxychains4"
             | "timeout"
             | "nice"
             | "nohup"
             | "stdbuf"
-    )
+            | "setsid"
+            | "sudo"
+            | "doas"
+            | "strace"
+            | "perl"
+            | "ruby"
+            | "java"
+    ) || name.starts_with("python3.")
+        || name.starts_with("python2.")
+        || (name.starts_with("node")
+            && name[4..].bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            && name.len() > 4)
 }
 
 async fn send_signal_to_pid(pid: u32, signal: &str) -> bool {
@@ -3197,6 +3236,23 @@ mod tests {
             wrapped.detached_daemon_markers(),
             vec!["my-mcp-shim.py".to_string()],
             "generic wrappers/interpreters must never be derived as detached daemon markers"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_bounded_line_enforces_frame_limit() {
+        let mut ok_reader = BufReader::new(&b"hello\nworld\n"[..]);
+        assert_eq!(
+            read_bounded_line(&mut ok_reader, 16)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("hello\n")
+        );
+        let mut oversized_reader = BufReader::new(&b"0123456789abcdef\n"[..]);
+        assert!(
+            read_bounded_line(&mut oversized_reader, 8).await.is_err(),
+            "frame exceeding max_bytes must fail closed"
         );
     }
 
