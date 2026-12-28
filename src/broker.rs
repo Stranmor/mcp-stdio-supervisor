@@ -1,4 +1,4 @@
-//! Shared Unix-socket multi-client broker daemon, lock-free control-plane cache, and `--client` proxy.
+//! Shared Unix-socket multi-client broker daemon, non-blocking control-plane cache, and `--client` proxy.
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -27,10 +27,11 @@ use crate::http::{
 };
 use crate::process::SHUTDOWN_DEADLINE;
 use crate::protocol::{
-    ClientBootstrap, MAX_BROKER_FRAME_BYTES, MAX_INFLIGHT_PAYLOAD_BYTES, ProtocolState,
-    SUPERVISOR_BACKEND_ERROR, SUPERVISOR_PROTOCOL_ERROR, classify_request,
-    initialize_protocol_version, is_always_read_only_method, json_rpc_error_value, parse_request,
-    read_bounded_line, read_bounded_line_with_budget, response_with_id, tools_list_has_cursor,
+    ClientBootstrap, MAX_BROKER_FRAME_BYTES, MAX_INFLIGHT_PAYLOAD_BYTES, PayloadBudgetExhausted,
+    ProtocolState, SUPERVISOR_BACKEND_ERROR, SUPERVISOR_OVERLOADED_ERROR,
+    SUPERVISOR_PROTOCOL_ERROR, classify_request, initialize_protocol_version,
+    is_always_read_only_method, json_rpc_error_value, parse_request, read_bounded_line,
+    read_bounded_line_with_budget, response_with_id, tools_list_has_cursor,
     update_client_protocol_state, validate_bootstrap, write_json_line,
 };
 use crate::runtime::Runtime;
@@ -68,7 +69,7 @@ impl BrokerCache {
 }
 
 /// Shared multi-client runtime pairing a serialized backend [`Mutex`] with a
-/// lock-free [`RwLock`] control-plane cache for `initialize` and `tools/list`.
+/// non-blocking [`RwLock`] control-plane cache for `initialize` and `tools/list`.
 pub struct BrokerRuntime {
     runtime: Mutex<Runtime>,
     cache: RwLock<BrokerCache>,
@@ -83,7 +84,7 @@ impl BrokerRuntime {
         }
     }
 
-    /// Handles a client request via the lock-free control-plane cache or the
+    /// Handles a client request via the non-blocking control-plane cache or the
     /// serialized backend with dual read-only / mutating deadlines.
     pub async fn handle(&self, bootstrap: &ClientBootstrap, request: Value) -> Vec<Value> {
         let request_id = request.get("id").cloned().unwrap_or(Value::Null);
@@ -420,17 +421,13 @@ pub async fn run_broker_daemon(
     Ok(())
 }
 
-async fn write_broker_protocol_error<W>(writer: &mut BufWriter<W>, message: String) -> Result<()>
+async fn write_broker_error<W>(writer: &mut BufWriter<W>, code: i32, message: String) -> Result<()>
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
     let response = BrokerResponse {
         version: BROKER_PROTOCOL_VERSION,
-        messages: vec![json_rpc_error_value(
-            &Value::Null,
-            SUPERVISOR_PROTOCOL_ERROR,
-            message,
-        )],
+        messages: vec![json_rpc_error_value(&Value::Null, code, message)],
     };
     write_json_line(writer, &serde_json::to_value(response)?).await
 }
@@ -452,14 +449,20 @@ async fn handle_broker_connection(
         Ok(Ok(Some(res))) => res,
         Ok(Ok(None)) => return Ok(()),
         Ok(Err(error)) => {
+            let code = if error.downcast_ref::<PayloadBudgetExhausted>().is_some() {
+                SUPERVISOR_OVERLOADED_ERROR
+            } else {
+                SUPERVISOR_PROTOCOL_ERROR
+            };
             let _ =
-                write_broker_protocol_error(&mut writer, format!("broker frame rejected: {error}"))
+                write_broker_error(&mut writer, code, format!("broker frame rejected: {error}"))
                     .await;
             return Err(error);
         }
         Err(_) => {
-            let _ = write_broker_protocol_error(
+            let _ = write_broker_error(
                 &mut writer,
+                SUPERVISOR_PROTOCOL_ERROR,
                 "broker request read timed out".to_string(),
             )
             .await;
@@ -469,8 +472,9 @@ async fn handle_broker_connection(
     let envelope: BrokerRequest = match serde_json::from_str(line.trim_end_matches(['\r', '\n'])) {
         Ok(envelope) => envelope,
         Err(error) => {
-            let _ = write_broker_protocol_error(
+            let _ = write_broker_error(
                 &mut writer,
+                SUPERVISOR_PROTOCOL_ERROR,
                 format!("invalid broker request envelope: {error}"),
             )
             .await;
@@ -482,7 +486,7 @@ async fn handle_broker_connection(
             "unsupported broker protocol version {}; expected {}",
             envelope.version, BROKER_PROTOCOL_VERSION
         );
-        let _ = write_broker_protocol_error(&mut writer, message.clone()).await;
+        let _ = write_broker_error(&mut writer, SUPERVISOR_PROTOCOL_ERROR, message.clone()).await;
         bail!("{message}");
     }
 
@@ -538,7 +542,7 @@ pub async fn run_broker_client(config: SupervisorConfig) -> Result<()> {
                     &mut stdout,
                     &json_rpc_error_value(
                         request.get("id").unwrap_or(&Value::Null),
-                        -32_700,
+                        -32_600,
                         format!("invalid JSON-RPC request: {error}"),
                     ),
                 )
@@ -730,5 +734,54 @@ mod tests {
             cache.read_only_tools.is_empty(),
             "BrokerCache must clear stale read_only_tools when ProtocolState resets"
         );
+    }
+
+    #[tokio::test]
+    async fn broker_connection_returns_32083_overloaded_when_payload_budget_exhausted() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let (server_stream, client_stream) = UnixStream::pair().expect("UnixStream::pair");
+        let runtime = Arc::new(BrokerRuntime::new(SupervisorConfig {
+            version: crate::config::CONFIG_VERSION,
+            backend: crate::config::BackendConfig {
+                executable: PathBuf::from("/bin/true"),
+                args: Vec::new(),
+                cwd: None,
+                protocol_version: None,
+                detached_daemon_pid_file: None,
+                detached_daemon_markers: Vec::new(),
+            },
+            environment: crate::config::EnvironmentConfig::default(),
+            exclusive_locks: Vec::new(),
+            policy: crate::config::PolicyConfig::default(),
+            broker: None,
+        }));
+        let exhausted_budget = Arc::new(Semaphore::new(0));
+        let server = tokio::spawn(handle_broker_connection(
+            server_stream,
+            runtime,
+            exhausted_budget,
+        ));
+
+        let (read_half, mut write_half) = client_stream.into_split();
+        write_half
+            .write_all(b"{\"version\":1,\"bootstrap\":{},\"request\":{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}}\n")
+            .await
+            .expect("write broker frame");
+        write_half.shutdown().await.expect("shutdown write");
+
+        let mut reader = BufReader::new(read_half);
+        let mut line = String::new();
+        let bytes = reader.read_line(&mut line).await.expect("read response");
+        assert!(bytes > 0, "broker must reply with -32083 before closing");
+        let resp: Value = serde_json::from_str(line.trim()).expect("valid JSON response");
+        assert_eq!(
+            resp.pointer("/messages/0/error/code")
+                .and_then(Value::as_i64),
+            Some(i64::from(SUPERVISOR_OVERLOADED_ERROR)),
+            "expected -32083 overloaded error on budget exhaustion, got {resp}"
+        );
+        let err = server.await.expect("task join").unwrap_err();
+        assert!(err.downcast_ref::<PayloadBudgetExhausted>().is_some());
     }
 }

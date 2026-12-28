@@ -26,5 +26,5 @@ Before submitting changes, please review [ARCHITECTURE.md](ARCHITECTURE.md) and 
 ## Submitting Pull Requests
 
 - Keep PRs focused and include regression tests (or `proptest` properties) proving the bug or security invariant.
-- Ensure CI (`verify`, `msrv`, `musl`, `audit`) passes without warnings.
+- Ensure CI (`verify`, `msrv`, `musl`, `audit`, `CodeQL (rust)`, `CodeQL (actions)`) passes without warnings.
 - Update `CHANGELOG.md` and `README.md` when changing CLI flags, config fields, or protocol semantics.

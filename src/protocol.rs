@@ -30,6 +30,22 @@ pub const SUPERVISOR_POLICY_ERROR: i32 = -32_081;
 /// Malformed JSON-RPC envelope or incompatible broker protocol version.
 pub const SUPERVISOR_PROTOCOL_ERROR: i32 = -32_082;
 
+/// Shared aggregate in-flight payload memory budget exhausted; transient overload — retry after backoff.
+pub const SUPERVISOR_OVERLOADED_ERROR: i32 = -32_083;
+
+/// Typed error returned when [`read_bounded_line_with_budget`] hits the shared aggregate
+/// in-flight payload memory ceiling (`MAX_INFLIGHT_PAYLOAD_BYTES`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PayloadBudgetExhausted;
+
+impl std::fmt::Display for PayloadBudgetExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("aggregate in-flight payload memory budget exhausted")
+    }
+}
+
+impl std::error::Error for PayloadBudgetExhausted {}
+
 /// Replay and response-expectation policy derived for a parsed JSON-RPC message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RequestPolicy {
@@ -398,9 +414,7 @@ where
                 let chunk_u32 = u32::try_from(chunk).context("budget chunk overflow")?;
                 let permit = Arc::clone(sem)
                     .try_acquire_many_owned(chunk_u32)
-                    .map_err(|_| {
-                        anyhow::anyhow!("aggregate in-flight payload memory budget exhausted")
-                    })?;
+                    .map_err(|_| anyhow::Error::new(PayloadBudgetExhausted))?;
                 reserved = reserved.saturating_add(chunk);
                 permits.push(permit);
             }

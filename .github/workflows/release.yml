@@ -5,10 +5,7 @@ on:
     tags:
       - 'v*'
 
-permissions:
-  contents: write
-  id-token: write
-  attestations: write
+permissions: {}
 
 env:
   CARGO_TERM_COLOR: always
@@ -17,6 +14,10 @@ jobs:
   release:
     name: Test, Build, Attest & Publish Static Linux Binary
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -30,6 +31,18 @@ jobs:
 
       - name: Cache Cargo registry & build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Verify tag matches Cargo.toml version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          CARGO_VER="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          if [ "$TAG" != "v${CARGO_VER}" ]; then
+            echo "ERROR: tag $TAG does not match Cargo.toml version v${CARGO_VER}" >&2
+            exit 1
+          fi
+          echo "CARGO_VER=${CARGO_VER}" >> "$GITHUB_ENV"
 
       - name: Run full test suite on static musl target before publishing
         run: |
@@ -69,30 +82,42 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+          CARGO_VER: ${{ env.CARGO_VER }}
         run: |
           set -euo pipefail
           ARCHIVE="mcp-stdio-supervisor-${TAG}-x86_64-unknown-linux-musl.tar.gz"
+          CHANGELOG_SECTION="$(python3 - <<'PY'
+          import os, pathlib, sys
+          ver = os.environ["CARGO_VER"]
+          md = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          header = f"## [{ver}]"
+          start = md.find(header)
+          if start == -1:
+              sys.exit(f"Missing CHANGELOG.md section for {ver}")
+          after_header = md.find("\n", start)
+          next_sec = md.find("\n## [", after_header + 1)
+          body = (md[after_header + 1:] if next_sec == -1 else md[after_header + 1:next_sec]).strip()
+          print(body)
+          PY
+          )"
           cat > RELEASE_NOTES.md <<EOF
           ## mcp-stdio-supervisor ${TAG}
 
-          Hardened Rust stdio supervisor, multi-client Unix-socket broker, and loopback Streamable HTTP facade for stateful MCP backends.
+          ${CHANGELOG_SECTION}
 
-          ### Highlights
-          - **Graceful stop & direct signal delivery:** stops backends via stdin EOF → \`SIGTERM\` (1.5 s grace) → \`SIGKILL\` using direct \`libc::kill\` syscalls (no \`/bin/kill\` subprocess dependency).
-          - **Complete paginated \`tools/list\` learning:** walks \`nextCursor\` pages before classifying read-only replay safety and enforces read-only deadlines on cold-start direct stdio and broker calls.
-          - **Atomic \`O_NOFOLLOW | O_NONBLOCK\` + \`fstat\` hygiene:** verifies owner UID and \`0600\` permissions on open file descriptors for configs, secret sources, locks, HTTP Bearer tokens, and detached daemon PID files.
-          - **Hardened HTTP/1.1 & Unix broker transport:** full \`127.0.0.0/8\` loopback support, \`Expect: 100-continue\` / \`417\`, duplicate header rejection, auth/Host checks before \`405\`, shared 128 MiB in-flight payload budget, 64-connection Unix broker cap, and explicit \`-32082\` framing errors.
-          - **Production-only binary & SLSA provenance:** test fixture moved to \`examples/\`; release tarball ships static \`x86_64-unknown-linux-musl\` binary, systemd user unit example, \`SHA256SUMS\`, and GitHub SLSA build provenance attestation.
-
-          ### Install static Linux x86_64 binary
+          ### Verify & Install Static Linux x86_64 Binary
           \`\`\`bash
           RELEASE_BASE="https://github.com/Stranmor/mcp-stdio-supervisor/releases/download/${TAG}"
           curl -fsSLO "\${RELEASE_BASE}/${ARCHIVE}"
           curl -fsSLO "\${RELEASE_BASE}/SHA256SUMS"
           sha256sum -c SHA256SUMS
+          gh attestation verify "${ARCHIVE}" --repo Stranmor/mcp-stdio-supervisor
+          gh attestation verify SHA256SUMS --repo Stranmor/mcp-stdio-supervisor
           tar -xzf "${ARCHIVE}"
           ./mcp-stdio-supervisor-${TAG}-x86_64-unknown-linux-musl/mcp-stdio-supervisor --version
           \`\`\`
+
+          Full history: [CHANGELOG.md](https://github.com/Stranmor/mcp-stdio-supervisor/blob/${TAG}/CHANGELOG.md).
           EOF
           gh release create "${TAG}" "${ARCHIVE}" SHA256SUMS \
             --title "mcp-stdio-supervisor ${TAG}" \

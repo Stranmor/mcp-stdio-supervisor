@@ -513,14 +513,27 @@ pub async fn resolve_environment(config: &EnvironmentConfig) -> Result<ResolvedE
         }
     }
     for source in &config.sops {
-        validate_private_source(&source.path, "SOPS source")?;
+        let file = open_owner_only_regular_file(&source.path, "SOPS source", true)?;
         let extraction = format!("[\"{}\"]", source.key);
-        let output = Command::new("sops")
-            .arg("--decrypt")
-            .arg("--extract")
-            .arg(extraction)
-            .arg(&source.path)
-            .stdin(Stdio::null())
+        let mut command = Command::new("sops");
+        command.arg("--decrypt");
+        if let Some(input_type) = sops_input_type_for_path(&source.path) {
+            command
+                .arg("--input-type")
+                .arg(input_type)
+                .arg("--extract")
+                .arg(&extraction)
+                .arg("/dev/stdin")
+                .stdin(Stdio::from(file));
+        } else {
+            drop(file);
+            command
+                .arg("--extract")
+                .arg(&extraction)
+                .arg(&source.path)
+                .stdin(Stdio::null());
+        }
+        let output = command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()
@@ -545,11 +558,58 @@ pub async fn resolve_environment(config: &EnvironmentConfig) -> Result<ResolvedE
     Ok(ResolvedEnvironment(values.into_iter().collect()))
 }
 
+fn sops_input_type_for_path(path: &Path) -> Option<&'static str> {
+    match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("yaml" | "yml") => Some("yaml"),
+        Some("json") => Some("json"),
+        Some("env" | "dotenv") => Some("dotenv"),
+        Some("ini") => Some("ini"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+
+    #[test]
+    fn sops_input_type_maps_standard_extensions_for_fd_backed_decryption() {
+        assert_eq!(
+            sops_input_type_for_path(Path::new("/etc/mcp/secrets.yaml")),
+            Some("yaml")
+        );
+        assert_eq!(
+            sops_input_type_for_path(Path::new("/etc/mcp/secrets.YML")),
+            Some("yaml")
+        );
+        assert_eq!(
+            sops_input_type_for_path(Path::new("/etc/mcp/secrets.json")),
+            Some("json")
+        );
+        assert_eq!(
+            sops_input_type_for_path(Path::new("/etc/mcp/secrets.env")),
+            Some("dotenv")
+        );
+        assert_eq!(
+            sops_input_type_for_path(Path::new("/etc/mcp/secrets.dotenv")),
+            Some("dotenv")
+        );
+        assert_eq!(
+            sops_input_type_for_path(Path::new("/etc/mcp/secrets.ini")),
+            Some("ini")
+        );
+        assert_eq!(
+            sops_input_type_for_path(Path::new("/etc/mcp/secrets.bin")),
+            None
+        );
+    }
 
     #[test]
     fn static_secret_values_are_rejected() {

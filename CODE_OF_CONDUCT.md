@@ -17,4 +17,4 @@ We pledge to make participation in this project a harassment-free experience for
 
 ## Enforcement
 
-Instances of abusive or unacceptable behavior may be reported to the project maintainer via GitHub Issues or direct contact listed in [SECURITY.md](SECURITY.md).
+Instances of abusive or unacceptable behavior may be reported privately to the project maintainer via the direct contact channels listed in [SECURITY.md](SECURITY.md).

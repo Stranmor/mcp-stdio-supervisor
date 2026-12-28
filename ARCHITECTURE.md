@@ -20,7 +20,7 @@ When a backend exits unexpectedly or exceeds its request deadline, the superviso
 3. **Mutating (never auto-replayed):** Any `tools/call` missing `readOnlyHint: true`, any unknown tool name, or any uncatalogued custom method.
 
 Paginated discovery & cold-start invariant:
-- Before executing a cold-start `tools/call` (or after `notifications/tools/list_changed` invalidates the catalog), both direct stdio and broker modes walk `tools/list` across all `nextCursor` pages (capped at `64` pages) so page-2+ read-only tools are classified accurately for both policy enforcement and read-only deadlines.
+- Before executing a cold-start `tools/call` (or after `notifications/tools/list_changed` invalidates the catalog), both direct stdio and broker modes walk `tools/list` across `nextCursor` pages up to `MAX_TOOLS_LIST_PAGES = 64` so page-2+ read-only tools are classified accurately for both policy enforcement and read-only deadlines. If the backend advertises more than 64 pages or returns a repeated cursor cycle, the supervisor logs a `WARN` and stops fail-closed (uncatalogued tools remain treated as mutating).
 - Unpaginated `tools/list` results replace the learned read-only set; paginated subsequent pages (`cursor != null`) extend it without dropping page 1.
 
 Recovery behavior:
@@ -35,10 +35,10 @@ The broker stores two synchronized structures:
 
 Once populated, incoming `initialize`, `notifications/initialized`, and unpaginated `tools/list` requests (no `params.cursor`) are answered directly from `cache.read()` without blocking on `runtime.lock()`. Paginated `tools/list` requests bypass the cache and forward directly to the backend.
 
-Transport bounds on the Unix broker:
+Transport bounds & error contracts on the Unix broker and stdio:
 - Up to `64` concurrent Unix broker connections (`MAX_CONCURRENT_BROKER_CONNECTIONS`).
-- Shared `128 MiB` in-flight payload semaphore (`MAX_INFLIGHT_PAYLOAD_BYTES`) across both Unix broker and HTTP listeners, acquired in 64 KiB quanta while reading frames.
-- Malformed, oversized, or broker-version-mismatched frames return explicit JSON-RPC `-32082` (`SUPERVISOR_PROTOCOL_ERROR`) before closing the connection.
+- Shared `128 MiB` in-flight payload semaphore (`MAX_INFLIGHT_PAYLOAD_BYTES`) across both Unix broker and HTTP listeners, acquired in 64 KiB quanta while reading frames. Saturation returns `503 Service Unavailable` (`Retry-After: 1`) on HTTP and JSON-RPC `-32083` (`SUPERVISOR_OVERLOADED_ERROR`) on the Unix broker.
+- Malformed JSON syntax returns `-32700`, invalid JSON-RPC 2.0 envelopes return `-32600` (preserving `id`), invalid `initialize` params return `-32602`, and malformed/oversized/version-mismatched broker frames return `-32082` (`SUPERVISOR_PROTOCOL_ERROR`) before closing the connection.
 - `--client` bounds response waits to `request_deadline_secs() + 30s` so a wedged daemon socket can never hang a client indefinitely.
 
 ## 4. Dual Deadlines & Safe Detached-Daemon Recycling
@@ -65,14 +65,14 @@ When `backend.detached_daemon_pid_file` is configured and a request times out:
   - Concurrency bounded to `64` in-flight HTTP connections; `10s` header timeout and `30s` body timeout (`408 Request Timeout`); shared `128 MiB` aggregate payload budget (`503 Service Unavailable` with `Retry-After: 1` when saturated); incremental body reading capped at `64 KiB` initial allocation; `64 MiB` per-request cap.
   - `POST /mcp` requires a single `Content-Type: application/json`, a single valid `Content-Length` (`<= 64 MiB`), and a single JSON-RPC object (batches return `400`).
   - Supports `Expect: 100-continue` (sending `HTTP/1.1 100 Continue` only after guards and payload-budget admission succeed) and rejects unknown `Expect` values with `417 Expectation Failed` and duplicate `Expect` / `Content-Type` with `400 Bad Request`.
-  - Notifications (no `id`) return `202 Accepted` with empty body; responses match strictly by JSON-RPC `id` (never substituting an unrelated frame).
-  - `GET /mcp` and unsupported methods return `405 Method Not Allowed` (`allow: POST, DELETE`); `DELETE /mcp` returns `204 No Content`.
+  - Notifications (no `id`) return `202 Accepted` with `content-length: 0` and no `content-type`; responses match strictly by JSON-RPC `id` (never substituting an unrelated frame).
+  - `GET /mcp` and unsupported methods return `405 Method Not Allowed` (`allow: POST, DELETE`); `DELETE /mcp` returns `204 No Content` with no `content-type` or `content-length` (RFC 9110 §15.3.5).
   - Every connection closes after one response (`Connection: close`) with RFC 9112 §9.6 half-close and bounded lingering drain.
 
 ## 6. Secret Isolation & File Permissions
 
 - `environment.clear` defaults to `true`, stripping ambient host environment variables unless explicitly listed in `inherit` or `rename_inherit`.
 - `environment.static` rejects keys whose names indicate secret material (`*_TOKEN`, `*_SECRET`, `*_KEY`, `*_PASSWORD`, `*_HASH`, `*_COOKIE`) so credentials cannot accidentally be committed into JSON configs.
-- `supervisor.json`, `dotenv`, `sops`, `http_auth_token_file`, and exclusive lock files are opened with `O_NOFOLLOW | O_NONBLOCK` and checked via `fstat` (`is_file()`, `uid == euid`, `0600`) to eliminate symlink TOCTOU races. `backend.executable` must be an absolute, non-symlink, regular file with an execute bit (`mode & 0o111 != 0`).
+- `supervisor.json`, `dotenv`, `http_auth_token_file`, detached daemon PID files, and exclusive lock files are opened with `O_NOFOLLOW | O_NONBLOCK`, checked via `fstat` (`is_file()`, `uid == euid`, `0600`), and consumed directly from the validated file descriptor to eliminate symlink TOCTOU races. Standard-format `sops` sources (`.yaml`/`.yml`/`.json`/`.env`/`.dotenv`/`.ini`) likewise pipe the validated FD to `sops --decrypt --input-type <fmt> --extract <expr> /dev/stdin`; unrecognized `sops` extensions fall back to pre-exec `fstat` validation and path invocation. `backend.executable` must be an absolute, non-symlink, regular file with an execute bit (`mode & 0o111 != 0`).
 - Resolved secret values are wrapped in `zeroize::Zeroizing<String>` inside the supervisor before child spawn (`std::process::Command::env` copies the map into the child's `execve` block; `dotenvy` parses lines into transient `String`s before wrapping).
 - Unix broker sockets live in owner-only (`0700`, non-symlink, `uid == euid`) parent directories with `0600` socket permissions and `fs2` exclusive `flock` leases.

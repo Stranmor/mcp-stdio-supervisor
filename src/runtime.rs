@@ -65,9 +65,10 @@ impl Runtime {
         let parsed = match parse_request(&request) {
             Ok(parsed) => parsed,
             Err(error) => {
+                let request_id = request.get("id").unwrap_or(&Value::Null);
                 return vec![json_rpc_error_value(
-                    &Value::Null,
-                    -32_700,
+                    request_id,
+                    -32_600,
                     format!("invalid JSON-RPC request: {error}"),
                 )];
             }
@@ -318,8 +319,9 @@ impl Runtime {
         let mut seen_cursors = HashSet::new();
         let mut merged_read_only = HashSet::new();
         let mut first_page: Option<Value> = None;
+        let mut pages_fetched = 0_usize;
 
-        for _page in 0..MAX_TOOLS_LIST_PAGES {
+        for page in 0..MAX_TOOLS_LIST_PAGES {
             let tools_id = self.allocate_backend_id();
             let params = match &cursor {
                 Some(c) => json!({ "cursor": c }),
@@ -342,6 +344,7 @@ impl Runtime {
                         .is_some_and(|resp| resp.get("error").is_none()) =>
                 {
                     let tools_response = tools_exchange.response.expect("checked above");
+                    pages_fetched = page + 1;
                     merged_read_only.extend(read_only_tools(&tools_response));
                     let next_cursor = tools_response
                         .pointer("/result/nextCursor")
@@ -352,10 +355,27 @@ impl Runtime {
                         first_page = Some(tools_response);
                     }
                     match next_cursor {
+                        Some(next) if page + 1 == MAX_TOOLS_LIST_PAGES => {
+                            warn!(
+                                max_pages = MAX_TOOLS_LIST_PAGES,
+                                read_only_count = merged_read_only.len(),
+                                next_cursor = %next,
+                                "backend tools/list exceeded MAX_TOOLS_LIST_PAGES; truncating catalog fail-closed (tools on later pages remain mutating)"
+                            );
+                            break;
+                        }
                         Some(next) if seen_cursors.insert(next.clone()) => {
                             cursor = Some(next);
                         }
-                        _ => break,
+                        Some(repeated) => {
+                            warn!(
+                                pages = pages_fetched,
+                                cursor = %repeated,
+                                "backend tools/list returned a repeated nextCursor cycle; stopping pagination fail-closed"
+                            );
+                            break;
+                        }
+                        None => break,
                     }
                 }
                 Ok(_) => {
@@ -915,6 +935,50 @@ mod tests {
             wrapped.detached_daemon_markers(),
             vec!["my-mcp-shim.py".to_string()],
             "generic wrappers/interpreters must never be derived as detached daemon markers"
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_distinguishes_invalid_request_32600_and_invalid_params_32602_preserving_id() {
+        let mut runtime = Runtime::new(SupervisorConfig {
+            version: CONFIG_VERSION,
+            backend: BackendConfig {
+                executable: PathBuf::from("/bin/true"),
+                args: Vec::new(),
+                cwd: None,
+                protocol_version: None,
+                detached_daemon_pid_file: None,
+                detached_daemon_markers: Vec::new(),
+            },
+            environment: EnvironmentConfig::default(),
+            exclusive_locks: Vec::new(),
+            policy: PolicyConfig::default(),
+            broker: None,
+        });
+
+        let missing_method = runtime.handle(json!({ "jsonrpc": "2.0", "id": 77 })).await;
+        assert_eq!(missing_method.len(), 1);
+        assert_eq!(missing_method[0].get("id"), Some(&json!(77)));
+        assert_eq!(
+            missing_method[0]
+                .pointer("/error/code")
+                .and_then(Value::as_i64),
+            Some(-32_600)
+        );
+
+        let bad_init = runtime
+            .handle(json!({
+                "jsonrpc": "2.0",
+                "id": "init-bad",
+                "method": "initialize",
+                "params": { "protocolVersion": "bad\nversion" }
+            }))
+            .await;
+        assert_eq!(bad_init.len(), 1);
+        assert_eq!(bad_init[0].get("id"), Some(&json!("init-bad")));
+        assert_eq!(
+            bad_init[0].pointer("/error/code").and_then(Value::as_i64),
+            Some(-32_602)
         );
     }
 }

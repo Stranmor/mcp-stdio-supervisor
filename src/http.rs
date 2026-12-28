@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde_json::Value;
-use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
@@ -492,17 +492,36 @@ where
 {
     let mut raw = Vec::new();
     loop {
-        let mut byte = [0_u8; 1];
-        reader
-            .read_exact(&mut byte)
+        let buf = reader
+            .fill_buf()
             .await
             .map_err(|_| HttpStatus::BadRequest)?;
-        raw.push(byte[0]);
-        if raw.len() > MAX_HTTP_HEADER_BYTES {
+        if buf.is_empty() {
             return Err(HttpStatus::BadRequest);
         }
-        if raw.len() >= 4 && raw[raw.len() - 4..] == *b"\r\n\r\n" {
+        let prev_len = raw.len();
+        let remaining = MAX_HTTP_HEADER_BYTES.saturating_sub(prev_len);
+        // Copy at most `remaining + 1` bytes so we can detect oversized headers
+        // while still recognizing `\r\n\r\n` ending right at MAX_HTTP_HEADER_BYTES.
+        let probe_len = buf.len().min(remaining.saturating_add(1));
+        raw.extend_from_slice(&buf[..probe_len]);
+        let search_start = prev_len.saturating_sub(3);
+        if let Some(rel_pos) = raw[search_start..]
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+        {
+            let head_end = search_start + rel_pos + 4;
+            if head_end > MAX_HTTP_HEADER_BYTES {
+                return Err(HttpStatus::BadRequest);
+            }
+            let consume_from_buf = head_end - prev_len;
+            raw.truncate(head_end);
+            reader.consume(consume_from_buf);
             break;
+        }
+        reader.consume(probe_len);
+        if raw.len() > MAX_HTTP_HEADER_BYTES {
+            return Err(HttpStatus::BadRequest);
         }
     }
     let head = String::from_utf8(raw).map_err(|_| HttpStatus::BadRequest)?;
@@ -650,12 +669,21 @@ async fn write_http_response<W>(
 where
     W: AsyncWrite + Unpin,
 {
-    let length = body.map_or(0, <[u8]>::len);
-    let mut head = format!(
-        "HTTP/1.1 {} {}\r\ncontent-type: application/json\r\ncontent-length: {length}\r\nconnection: close\r\n",
-        status.code(),
-        status.reason()
-    );
+    let mut head = format!("HTTP/1.1 {} {}\r\n", status.code(), status.reason());
+    if status != HttpStatus::NoContent {
+        match body {
+            Some(bytes) if !bytes.is_empty() => {
+                head.push_str(&format!(
+                    "content-type: application/json\r\ncontent-length: {}\r\n",
+                    bytes.len()
+                ));
+            }
+            _ => {
+                head.push_str("content-length: 0\r\n");
+            }
+        }
+    }
+    head.push_str("connection: close\r\n");
     if status == HttpStatus::MethodNotAllowed {
         head.push_str("allow: POST, DELETE\r\n");
     }
@@ -670,7 +698,10 @@ where
         .write_all(head.as_bytes())
         .await
         .context("write HTTP response head")?;
-    if let Some(body) = body {
+    if status != HttpStatus::NoContent
+        && let Some(body) = body
+        && !body.is_empty()
+    {
         writer
             .write_all(body)
             .await
@@ -926,5 +957,65 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn write_http_response_follows_rfc_9110_empty_body_framing() {
+        let mut out_204 = BufWriter::new(Vec::new());
+        write_http_response(&mut out_204, HttpStatus::NoContent, None)
+            .await
+            .expect("write 204");
+        let text_204 = String::from_utf8(out_204.into_inner()).expect("utf8");
+        assert!(text_204.starts_with("HTTP/1.1 204 No Content\r\n"));
+        assert!(!text_204.to_ascii_lowercase().contains("content-type:"));
+        assert!(!text_204.to_ascii_lowercase().contains("content-length:"));
+
+        let mut out_202 = BufWriter::new(Vec::new());
+        write_http_response(&mut out_202, HttpStatus::Accepted, None)
+            .await
+            .expect("write 202");
+        let text_202 = String::from_utf8(out_202.into_inner()).expect("utf8");
+        assert!(text_202.starts_with("HTTP/1.1 202 Accepted\r\n"));
+        assert!(!text_202.to_ascii_lowercase().contains("content-type:"));
+        assert!(
+            text_202
+                .to_ascii_lowercase()
+                .contains("content-length: 0\r\n")
+        );
+
+        let mut out_200 = BufWriter::new(Vec::new());
+        write_http_response(&mut out_200, HttpStatus::Ok, Some(b"{\"ok\":true}"))
+            .await
+            .expect("write 200");
+        let text_200 = String::from_utf8(out_200.into_inner()).expect("utf8");
+        assert!(text_200.contains("content-type: application/json\r\n"));
+        assert!(text_200.contains("content-length: 11\r\n"));
+        assert!(text_200.ends_with("\r\n\r\n{\"ok\":true}"));
+    }
+
+    #[tokio::test]
+    async fn read_http_request_head_preserves_body_across_tiny_buf_chunks_and_caps_header_size() {
+        let payload = b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:18731\r\nContent-Length: 13\r\n\r\n{\"hello\":123}";
+        // Tiny 3-byte BufReader forces `\r\n\r\n` to span chunk boundaries.
+        let mut reader = BufReader::with_capacity(3, &payload[..]);
+        let head = read_http_request_head(&mut reader)
+            .await
+            .expect("chunked head must parse");
+        assert_eq!(head.method, HttpMethod::Post);
+        assert_eq!(head.target, "/mcp");
+        assert_eq!(head.content_length, Some(13));
+        let mut remaining_body = Vec::new();
+        reader
+            .read_to_end(&mut remaining_body)
+            .await
+            .expect("read remaining body");
+        assert_eq!(remaining_body, b"{\"hello\":123}");
+
+        let oversized = vec![b'A'; MAX_HTTP_HEADER_BYTES + 16];
+        let mut oversized_reader = BufReader::new(&oversized[..]);
+        assert_eq!(
+            read_http_request_head(&mut oversized_reader).await,
+            Err(HttpStatus::BadRequest)
+        );
     }
 }

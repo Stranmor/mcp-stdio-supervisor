@@ -7,7 +7,7 @@
 //! - [`protocol`] — JSON-RPC 2.0 bounded framing, canonical MCP protocol-version pinning, and fail-closed replay classification (`readOnlyHint: true` only).
 //! - [`process`] — supervised child `stdio` I/O and `/proc/<pid>` (`stat` start-time + `cmdline` basename) identity verification for detached daemons.
 //! - [`runtime`] — single-backend crash recovery, bootstrap replay, dual read-only / mutating deadlines, and standalone `stdio` loop.
-//! - [`broker`] — multi-client Unix-socket daemon (`--daemon`), lock-free `RwLock` control-plane cache, and `--client` stdio proxy.
+//! - [`broker`] — multi-client Unix-socket daemon (`--daemon`), non-blocking `RwLock` control-plane cache, and `--client` stdio proxy.
 //! - [`http`] — loopback-only Streamable HTTP/1.1 facade (`POST /mcp`) with `Host`/`Origin` DNS-rebinding guards and constant-time Bearer token auth.
 
 pub mod broker;
