@@ -477,6 +477,13 @@ pub fn looks_secret_bearing(key: &str) -> bool {
 /// Resolves inherited, static, `dotenv`, and SOPS environment values into
 /// `Zeroizing` buffers before spawning the supervised child process.
 pub async fn resolve_environment(config: &EnvironmentConfig) -> Result<ResolvedEnvironment> {
+    resolve_environment_with_sops_bin(config, Path::new("sops")).await
+}
+
+async fn resolve_environment_with_sops_bin(
+    config: &EnvironmentConfig,
+    sops_bin: &Path,
+) -> Result<ResolvedEnvironment> {
     let mut values = BTreeMap::<String, Zeroizing<String>>::new();
     for key in &config.inherit {
         if let Ok(value) = std::env::var(key) {
@@ -515,7 +522,7 @@ pub async fn resolve_environment(config: &EnvironmentConfig) -> Result<ResolvedE
     for source in &config.sops {
         let file = open_owner_only_regular_file(&source.path, "SOPS source", true)?;
         let extraction = format!("[\"{}\"]", source.key);
-        let mut command = Command::new("sops");
+        let mut command = Command::new(sops_bin);
         command.arg("--decrypt");
         if let Some(input_type) = sops_input_type_for_path(&source.path) {
             command
@@ -795,6 +802,59 @@ mod tests {
         };
         validate_config(&cfg).expect(
             "validate_config must only require an absolute path for http_auth_token_file so --client and direct stdio do not fail on daemon-only token files",
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_environment_streams_yaml_sops_source_via_verified_fd_stdin() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let secret_file = dir.path().join("secrets.yaml");
+        std::fs::write(&secret_file, "API_TOKEN: super-secret-from-stdin\n").expect("write yaml");
+        std::fs::set_permissions(&secret_file, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod 0600");
+
+        let mock_sops = dir.path().join("mock-sops.sh");
+        std::fs::write(
+            &mock_sops,
+            "#!/bin/sh\n\
+             set -eu\n\
+             if [ \"$1\" != \"--decrypt\" ] || [ \"$2\" != \"--input-type\" ] || [ \"$3\" != \"yaml\" ] || [ \"$4\" != \"--extract\" ] || [ \"$5\" != '[\"API_TOKEN\"]' ] || [ \"$6\" != \"/dev/stdin\" ]; then\n\
+               echo \"unexpected args: $*\" >&2\n\
+               exit 2\n\
+             fi\n\
+             sed -n 's/^API_TOKEN:[[:space:]]*//p'\n",
+        )
+        .expect("write mock sops");
+        std::fs::set_permissions(&mock_sops, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 0755");
+
+        let env_cfg = EnvironmentConfig {
+            inherit: Vec::new(),
+            rename_inherit: BTreeMap::new(),
+            static_values: BTreeMap::new(),
+            dotenv: Vec::new(),
+            sops: vec![SopsSource {
+                path: secret_file.clone(),
+                key: "API_TOKEN".to_string(),
+                env: "BACKEND_API_TOKEN".to_string(),
+            }],
+        };
+        let resolved = resolve_environment_with_sops_bin(&env_cfg, &mock_sops)
+            .await
+            .expect("FD-backed sops resolution must succeed");
+        let map: BTreeMap<_, _> = resolved.iter().map(|(k, v)| (k, v.to_string())).collect();
+        assert_eq!(
+            map.get("BACKEND_API_TOKEN").map(String::as_str),
+            Some("super-secret-from-stdin")
+        );
+
+        std::fs::set_permissions(&secret_file, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod 0644");
+        assert!(
+            resolve_environment_with_sops_bin(&env_cfg, &mock_sops)
+                .await
+                .is_err(),
+            "world-readable SOPS file must fail closed"
         );
     }
 

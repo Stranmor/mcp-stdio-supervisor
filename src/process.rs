@@ -36,6 +36,11 @@ pub const BACKEND_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// service stop timeouts (30 s) guarantees predictable shutdown and child reaping.
 pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
 
+/// Hard upper bound on unsolicited backend notifications buffered during a single request exchange.
+pub(crate) const MAX_EXCHANGE_NOTIFICATIONS: usize = 256;
+/// Hard upper bound on aggregate raw JSON bytes of buffered notifications during one exchange.
+pub(crate) const MAX_EXCHANGE_NOTIFICATION_BYTES: usize = 4 * 1024 * 1024;
+
 pub(crate) struct BackendExchange {
     pub notifications: Vec<Value>,
     pub response: Option<Value>,
@@ -110,6 +115,7 @@ impl BackendProcess {
         }
 
         let mut notifications = Vec::new();
+        let mut notification_bytes: usize = 0;
         loop {
             let line = read_bounded_line(&mut self.stdout, MAX_BROKER_FRAME_BYTES)
                 .await
@@ -126,6 +132,14 @@ impl BackendProcess {
                 });
             }
             if value.get("id").is_none() && value.get("method").and_then(Value::as_str).is_some() {
+                notification_bytes = notification_bytes.saturating_add(raw.len());
+                if notifications.len() >= MAX_EXCHANGE_NOTIFICATIONS
+                    || notification_bytes > MAX_EXCHANGE_NOTIFICATION_BYTES
+                {
+                    bail!(
+                        "backend exceeded bounded in-flight notification buffer ({MAX_EXCHANGE_NOTIFICATIONS} messages / {MAX_EXCHANGE_NOTIFICATION_BYTES} bytes) before responding"
+                    );
+                }
                 notifications.push(value);
                 continue;
             }
@@ -217,7 +231,11 @@ pub(crate) fn read_bounded_pid_file(path: &Path) -> Option<u32> {
         .open(path)
         .ok()?;
     let metadata = file.metadata().ok()?;
-    if !metadata.file_type().is_file() || metadata.uid() != current_euid() || metadata.len() > 64 {
+    if !metadata.file_type().is_file()
+        || metadata.uid() != current_euid()
+        || (metadata.mode() & 0o077) != 0
+        || metadata.len() > 64
+    {
         return None;
     }
     let mut raw = String::new();
@@ -286,4 +304,95 @@ pub(crate) fn proc_matches_identity(pid: u32, expected_starttime: u64, markers: 
         return false;
     };
     cmdline_matches_markers(&cmdline_bytes, markers)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::config::{
+        BackendConfig, CONFIG_VERSION, EnvironmentConfig, PolicyConfig, SupervisorConfig,
+    };
+
+    #[test]
+    fn read_bounded_pid_file_enforces_0600_owner_only_permissions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("daemon.lock");
+        std::fs::write(&pid_file, "999999\n").expect("write pid");
+
+        std::fs::set_permissions(&pid_file, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod 0644");
+        assert_eq!(
+            read_bounded_pid_file(&pid_file),
+            None,
+            "world-readable 0644 PID file must be rejected"
+        );
+
+        std::fs::set_permissions(&pid_file, std::fs::Permissions::from_mode(0o640))
+            .expect("chmod 0640");
+        assert_eq!(
+            read_bounded_pid_file(&pid_file),
+            None,
+            "group-readable 0640 PID file must be rejected"
+        );
+
+        std::fs::set_permissions(&pid_file, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod 0600");
+        assert_eq!(
+            read_bounded_pid_file(&pid_file),
+            Some(999_999),
+            "owner-only 0600 PID file must be accepted"
+        );
+    }
+
+    #[tokio::test]
+    async fn backend_exchange_fails_closed_when_unsolicited_notifications_exceed_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("noisy-backend.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nread _req\ni=0\nwhile [ \"$i\" -lt {} ]; do\n  printf '{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{{\"i\":%d}}}}\\n' \"$i\"\n  i=$((i + 1))\ndone\nprintf '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{}}}}\\n'\n",
+                MAX_EXCHANGE_NOTIFICATIONS + 5
+            ),
+        )
+        .expect("write script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 0755");
+
+        let cfg = SupervisorConfig {
+            version: CONFIG_VERSION,
+            backend: BackendConfig {
+                executable: script,
+                args: Vec::new(),
+                cwd: None,
+                protocol_version: None,
+                detached_daemon_pid_file: None,
+                detached_daemon_markers: Vec::new(),
+            },
+            environment: EnvironmentConfig::default(),
+            exclusive_locks: Vec::new(),
+            policy: PolicyConfig::default(),
+            broker: None,
+        };
+        let mut proc = BackendProcess::spawn(&cfg).await.expect("spawn");
+        let err = proc
+            .exchange(
+                &json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+                RequestPolicy::READ_ONLY,
+                &json!(1),
+            )
+            .await
+            .err()
+            .expect("must fail closed when notification cap is exceeded");
+        assert!(
+            err.to_string()
+                .contains("exceeded bounded in-flight notification buffer"),
+            "unexpected error: {err}"
+        );
+        proc.stop().await;
+    }
 }

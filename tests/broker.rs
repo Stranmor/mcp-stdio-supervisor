@@ -726,6 +726,7 @@ async fn wedged_detached_daemon_is_recycled_on_read_only_deadline_timeout() -> R
     let detached_pid = detached.id().context("detached daemon pid missing")?;
     let pid_file = daemon_dir.join("daemon.lock");
     std::fs::write(&pid_file, format!("{detached_pid}\n"))?;
+    std::fs::set_permissions(&pid_file, std::fs::Permissions::from_mode(0o600))?;
 
     set_static_env(&setup.config, "FIXTURE_HEALTH_DELAY_MS", "600000")?;
     set_static_env(&setup.config, "FIXTURE_HEALTH_DELAY_GENERATION", "1")?;
@@ -809,6 +810,7 @@ async fn unrelated_pid_in_detached_daemon_lock_is_not_signalled() -> Result<()> 
     let unrelated_pid = unrelated.id().context("unrelated pid missing")?;
     let pid_file = daemon_dir.join("daemon.lock");
     std::fs::write(&pid_file, format!("{unrelated_pid}\n"))?;
+    std::fs::set_permissions(&pid_file, std::fs::Permissions::from_mode(0o600))?;
 
     set_static_env(&setup.config, "FIXTURE_HEALTH_DELAY_MS", "600000")?;
     set_static_env(&setup.config, "FIXTURE_HEALTH_DELAY_GENERATION", "1")?;

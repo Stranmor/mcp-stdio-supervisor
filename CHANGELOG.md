@@ -4,6 +4,16 @@ All notable changes to `mcp-stdio-supervisor` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and semantic versioning.
 
+## [0.1.3] - 2026-12-28
+
+### Fixed
+
+- **Strict `0600` mode enforcement on detached-daemon PID files (`src/process.rs`):** Enforced `(metadata.mode() & 0o077) == 0` via `fstat` inside `read_bounded_pid_file`, matching the security contract documented across `README.md`, `ARCHITECTURE.md`, and `SECURITY.md`, with regression tests rejecting `0644`/`0640` files.
+- **Bounded in-flight notification buffer (`src/process.rs`):** Capped unsolicited backend notifications buffered during a single `BackendProcess::exchange` at `256` messages and `4 MiB` aggregate raw bytes (`MAX_EXCHANGE_NOTIFICATIONS` / `MAX_EXCHANGE_NOTIFICATION_BYTES`), failing closed instead of accumulating unbounded memory.
+- **Unified shutdown preemption in `--daemon` mode (`src/runtime.rs`, `src/broker.rs`):** Wired a `tokio::sync::watch` shutdown signal from `run_daemon` (`SIGTERM`/`SIGINT`) through `BrokerRuntime::signal_shutdown()` into `Runtime::recycle_detached_daemon()`, preempting the `2s` wait and `SIGKILL` escalation promptly in both `--daemon` and direct-stdio modes.
+- **Early JSON-RPC validation in `BrokerRuntime::handle` (`src/broker.rs`):** Validated `parse_request(&request)` before acquiring the runtime mutex or triggering cold-start catalog refresh, ensuring malformed envelopes (e.g., `jsonrpc != "2.0"` with `method: "tools/call"`) return `-32600` without spawning the backend.
+- **Expanded hardening test coverage & release workflow gates (`src/process.rs`, `src/config.rs`, `src/broker.rs`, `src/runtime.rs`, `src/http.rs`, `.github/workflows/release.yml`):** Added automated unit tests for FD-backed `sops --input-type ... /dev/stdin` execution, HTTP `503 Retry-After: 1` payload-budget saturation, HTTP `408` header/body deadlines, `MAX_TOOLS_LIST_PAGES` cap and `nextCursor` cycle termination, `systemd_unit` auto-activation, `0600` PID enforcement, bounded notifications, and daemon shutdown preemption; added `cargo clippy --locked --all-targets -- -D warnings` to `release.yml`.
+
 ## [0.1.2] - 2026-12-28
 
 ### Fixed

@@ -14,7 +14,7 @@ use serde_json::Value;
 use tokio::io::{BufReader, BufWriter};
 use tokio::net::{TcpListener, UnixListener, UnixStream};
 use tokio::process::Command;
-use tokio::sync::{Mutex, RwLock, Semaphore};
+use tokio::sync::{Mutex, RwLock, Semaphore, watch};
 use tokio::time::{Instant, sleep, timeout};
 use tracing::{info, warn};
 
@@ -73,26 +73,29 @@ impl BrokerCache {
 pub struct BrokerRuntime {
     runtime: Mutex<Runtime>,
     cache: RwLock<BrokerCache>,
+    shutdown_tx: watch::Sender<bool>,
 }
 
 impl BrokerRuntime {
     /// Constructs a new shared broker runtime around `config`.
     pub fn new(config: SupervisorConfig) -> Self {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         Self {
-            runtime: Mutex::new(Runtime::new(config)),
+            runtime: Mutex::new(Runtime::with_shutdown(config, shutdown_rx)),
             cache: RwLock::new(BrokerCache::default()),
+            shutdown_tx,
         }
+    }
+
+    /// Signals any in-flight detached-daemon recycle wait to stop immediately without escalating to `SIGKILL`.
+    pub fn signal_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
     }
 
     /// Handles a client request via the non-blocking control-plane cache or the
     /// serialized backend with dual read-only / mutating deadlines.
     pub async fn handle(&self, bootstrap: &ClientBootstrap, request: Value) -> Vec<Value> {
         let request_id = request.get("id").cloned().unwrap_or(Value::Null);
-        let request_method = request
-            .get("method")
-            .and_then(Value::as_str)
-            .unwrap_or("<unknown>")
-            .to_string();
         if let Err(error) = validate_bootstrap(bootstrap) {
             return vec![json_rpc_error_value(
                 &request_id,
@@ -100,6 +103,17 @@ impl BrokerRuntime {
                 format!("client bootstrap was rejected: {error}"),
             )];
         }
+        let parsed = match parse_request(&request) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                return vec![json_rpc_error_value(
+                    &request_id,
+                    -32_600,
+                    format!("invalid JSON-RPC request: {error}"),
+                )];
+            }
+        };
+        let request_method = parsed.method.clone();
 
         if let Some(messages) = self.fast_path(&request).await {
             return messages;
@@ -403,10 +417,17 @@ pub async fn run_broker_daemon(
                     });
                 }
             }
-            _ = terminate.recv() => break,
-            _ = interrupt.recv() => break,
+            _ = terminate.recv() => {
+                runtime.signal_shutdown();
+                break;
+            }
+            _ = interrupt.recv() => {
+                runtime.signal_shutdown();
+                break;
+            }
         }
     }
+    runtime.signal_shutdown();
     // Bounded shutdown: an in-flight backend exchange holds the runtime mutex
     // for as long as the backend stays silent, and a wedged backend never
     // answers. After the deadline the process exits anyway; the dropped child
@@ -654,6 +675,13 @@ async fn broker_roundtrip_once(
 }
 
 async fn connect_broker(broker: &BrokerConfig) -> Result<UnixStream> {
+    connect_broker_with_systemctl(broker, Path::new("systemctl")).await
+}
+
+async fn connect_broker_with_systemctl(
+    broker: &BrokerConfig,
+    systemctl_bin: &Path,
+) -> Result<UnixStream> {
     let deadline = Instant::now()
         .checked_add(Duration::from_millis(broker.connect_timeout_ms))
         .context("broker connect timeout exceeds the monotonic clock range")?;
@@ -666,7 +694,7 @@ async fn connect_broker(broker: &BrokerConfig) -> Result<UnixStream> {
         if !autostart_attempted {
             autostart_attempted = true;
             if let Some(unit) = &broker.systemd_unit {
-                let status = Command::new("systemctl")
+                let status = Command::new(systemctl_bin)
                     .arg("--user")
                     .arg("start")
                     .arg(unit)
@@ -783,5 +811,154 @@ mod tests {
         );
         let err = server.await.expect("task join").unwrap_err();
         assert!(err.downcast_ref::<PayloadBudgetExhausted>().is_some());
+    }
+
+    #[tokio::test]
+    async fn broker_runtime_rejects_invalid_jsonrpc_envelope_without_spawning_backend() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("backend-spawned.marker");
+        let script = dir.path().join("must-not-run.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch {}\nexit 1\n", marker.display()),
+        )
+        .expect("write script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 0755");
+
+        let runtime = BrokerRuntime::new(SupervisorConfig {
+            version: crate::config::CONFIG_VERSION,
+            backend: crate::config::BackendConfig {
+                executable: script,
+                args: Vec::new(),
+                cwd: None,
+                protocol_version: None,
+                detached_daemon_pid_file: None,
+                detached_daemon_markers: Vec::new(),
+            },
+            environment: crate::config::EnvironmentConfig::default(),
+            exclusive_locks: Vec::new(),
+            policy: crate::config::PolicyConfig::default(),
+            broker: None,
+        });
+
+        let replies = runtime
+            .handle(
+                &ClientBootstrap::default(),
+                json!({"jsonrpc": "1.0", "id": 91, "method": "tools/call", "params": {"name": "ping"}}),
+            )
+            .await;
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].get("id"), Some(&json!(91)));
+        assert_eq!(
+            replies[0].pointer("/error/code").and_then(Value::as_i64),
+            Some(-32_600)
+        );
+        assert!(
+            !marker.exists(),
+            "invalid JSON-RPC envelope must be rejected before spawning backend or refreshing catalog"
+        );
+    }
+
+    #[tokio::test]
+    async fn broker_signal_shutdown_preempts_detached_daemon_recycle_without_sigkill() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Spawn a child that traps and ignores SIGTERM so recycle_detached_daemon enters its 2s wait loop.
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("trap '' TERM; sleep 60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn sigterm-ignoring process");
+        let pid = child.id().expect("child pid");
+        let pid_file = dir.path().join("daemon.lock");
+        std::fs::write(&pid_file, format!("{pid}\n")).expect("write pid file");
+        std::fs::set_permissions(&pid_file, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod 0600");
+
+        let broker_runtime = Arc::new(BrokerRuntime::new(SupervisorConfig {
+            version: crate::config::CONFIG_VERSION,
+            backend: crate::config::BackendConfig {
+                executable: PathBuf::from("/bin/true"),
+                args: Vec::new(),
+                cwd: None,
+                protocol_version: None,
+                detached_daemon_pid_file: Some(pid_file),
+                detached_daemon_markers: vec!["sh".to_string()],
+            },
+            environment: crate::config::EnvironmentConfig::default(),
+            exclusive_locks: Vec::new(),
+            policy: crate::config::PolicyConfig::default(),
+            broker: None,
+        }));
+
+        let runtime_for_recycle = Arc::clone(&broker_runtime);
+        let started = Instant::now();
+        let recycle_task = tokio::spawn(async move {
+            let guard = runtime_for_recycle.runtime.lock().await;
+            guard.recycle_detached_daemon().await
+        });
+
+        sleep(Duration::from_millis(120)).await;
+        broker_runtime.signal_shutdown();
+        let recycled = timeout(Duration::from_secs(1), recycle_task)
+            .await
+            .expect("recycle must be preempted well before 2s SIGTERM timeout")
+            .expect("task join");
+        assert!(!recycled, "preempted recycle must return false");
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "expected prompt preemption, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            child.try_wait().expect("try_wait").is_none(),
+            "preempted recycle must not escalate to SIGKILL"
+        );
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
+
+    #[tokio::test]
+    async fn connect_broker_autostarts_systemd_unit_and_connects_once_socket_appears() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("auto.sock");
+        let args_log = dir.path().join("systemctl-args.txt");
+        let fake_systemctl = dir.path().join("fake-systemctl.sh");
+        std::fs::write(
+            &fake_systemctl,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" > {}\nexit 0\n",
+                args_log.display()
+            ),
+        )
+        .expect("write fake systemctl");
+        std::fs::set_permissions(&fake_systemctl, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 0755");
+
+        let sock_for_binder = sock_path.clone();
+        let binder = tokio::spawn(async move {
+            sleep(Duration::from_millis(120)).await;
+            let listener = UnixListener::bind(&sock_for_binder).expect("bind socket");
+            let (_stream, _) = listener.accept().await.expect("accept client");
+        });
+
+        let broker_cfg = BrokerConfig {
+            socket_path: sock_path.clone(),
+            lock_path: dir.path().join("auto.lock"),
+            connect_timeout_ms: 2_000,
+            systemd_unit: Some("mcp-test-broker.service".to_string()),
+            http_auth_token_file: None,
+        };
+        let stream = connect_broker_with_systemctl(&broker_cfg, &fake_systemctl)
+            .await
+            .expect("connect_broker must connect after systemd autostart");
+        drop(stream);
+        binder.await.expect("binder join");
+        let recorded = std::fs::read_to_string(&args_log).expect("read systemctl args");
+        assert_eq!(recorded.trim(), "--user start mcp-test-broker.service");
     }
 }

@@ -334,7 +334,7 @@ pub(crate) async fn handle_http_connection(
 }
 
 async fn handle_http_connection_inner<R, W>(
-    mut reader: &mut BufReader<R>,
+    reader: &mut BufReader<R>,
     writer: &mut BufWriter<W>,
     bound_port: u16,
     runtime: Arc<BrokerRuntime>,
@@ -345,7 +345,35 @@ where
     R: tokio::io::AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let head = match timeout(HTTP_HEADER_READ_TIMEOUT, read_http_request_head(reader)).await {
+    handle_http_connection_with_timeouts(
+        reader,
+        writer,
+        bound_port,
+        runtime,
+        http_auth_token,
+        payload_budget,
+        HTTP_HEADER_READ_TIMEOUT,
+        HTTP_BODY_READ_TIMEOUT,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_http_connection_with_timeouts<R, W>(
+    mut reader: &mut BufReader<R>,
+    writer: &mut BufWriter<W>,
+    bound_port: u16,
+    runtime: Arc<BrokerRuntime>,
+    http_auth_token: Option<Arc<Zeroizing<String>>>,
+    payload_budget: Arc<Semaphore>,
+    header_timeout: Duration,
+    body_timeout: Duration,
+) -> Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let head = match timeout(header_timeout, read_http_request_head(reader)).await {
         Ok(Ok(head)) => head,
         Ok(Err(status)) => {
             write_http_response(writer, status, None).await?;
@@ -433,7 +461,7 @@ where
     }
     let mut body = Vec::with_capacity(content_length.min(64 * 1024));
     let read_res = timeout(
-        HTTP_BODY_READ_TIMEOUT,
+        body_timeout,
         (&mut reader)
             .take(content_length as u64)
             .read_to_end(&mut body),
@@ -1017,6 +1045,119 @@ mod tests {
         assert_eq!(
             read_http_request_head(&mut oversized_reader).await,
             Err(HttpStatus::BadRequest)
+        );
+    }
+
+    fn dummy_http_runtime() -> Arc<BrokerRuntime> {
+        Arc::new(BrokerRuntime::new(crate::config::SupervisorConfig {
+            version: crate::config::CONFIG_VERSION,
+            backend: crate::config::BackendConfig {
+                executable: std::path::PathBuf::from("/bin/true"),
+                args: Vec::new(),
+                cwd: None,
+                protocol_version: None,
+                detached_daemon_pid_file: None,
+                detached_daemon_markers: Vec::new(),
+            },
+            environment: crate::config::EnvironmentConfig::default(),
+            exclusive_locks: Vec::new(),
+            policy: crate::config::PolicyConfig::default(),
+            broker: None,
+        }))
+    }
+
+    #[tokio::test]
+    async fn http_returns_503_with_retry_after_when_payload_budget_is_exhausted() {
+        let req = b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:18731\r\nContent-Type: application/json\r\nContent-Length: 42\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}  ";
+        let mut reader = BufReader::new(&req[..]);
+        let mut writer = BufWriter::new(Vec::new());
+        handle_http_connection_with_timeouts(
+            &mut reader,
+            &mut writer,
+            18731,
+            dummy_http_runtime(),
+            None,
+            Arc::new(Semaphore::new(0)),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .await
+        .expect("handler must complete cleanly");
+        let resp = String::from_utf8(writer.into_inner()).expect("utf8");
+        assert!(
+            resp.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+            "expected 503, got {resp:?}"
+        );
+        assert!(
+            resp.to_ascii_lowercase().contains("retry-after: 1\r\n"),
+            "expected Retry-After: 1 header, got {resp:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_returns_408_on_stalled_headers_and_stalled_body() {
+        // 1. Stalled header timeout -> 408 Request Timeout
+        let (mut client_head, server_head) = tokio::io::duplex(256);
+        let (read_h, write_h) = tokio::io::split(server_head);
+        let mut reader_h = BufReader::new(read_h);
+        let mut writer_h = BufWriter::new(write_h);
+        client_head
+            .write_all(b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:18731\r\n")
+            .await
+            .expect("write partial headers");
+        handle_http_connection_with_timeouts(
+            &mut reader_h,
+            &mut writer_h,
+            18731,
+            dummy_http_runtime(),
+            None,
+            Arc::new(Semaphore::new(64 * 1024)),
+            Duration::from_millis(50),
+            Duration::from_secs(1),
+        )
+        .await
+        .expect("header timeout must return 408 cleanly");
+        drop(writer_h);
+        let mut resp_h = String::new();
+        client_head
+            .read_to_string(&mut resp_h)
+            .await
+            .expect("read 408 header response");
+        assert!(
+            resp_h.starts_with("HTTP/1.1 408 Request Timeout\r\n"),
+            "expected 408 on stalled headers, got {resp_h:?}"
+        );
+
+        // 2. Stalled body timeout -> 408 Request Timeout
+        let (mut client_body, server_body) = tokio::io::duplex(256);
+        let (read_b, write_b) = tokio::io::split(server_body);
+        let mut reader_b = BufReader::new(read_b);
+        let mut writer_b = BufWriter::new(write_b);
+        client_body
+            .write_all(b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:18731\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"partial\":")
+            .await
+            .expect("write partial body");
+        handle_http_connection_with_timeouts(
+            &mut reader_b,
+            &mut writer_b,
+            18731,
+            dummy_http_runtime(),
+            None,
+            Arc::new(Semaphore::new(64 * 1024)),
+            Duration::from_secs(1),
+            Duration::from_millis(50),
+        )
+        .await
+        .expect("body timeout must return 408 cleanly");
+        drop(writer_b);
+        let mut resp_b = String::new();
+        client_body
+            .read_to_string(&mut resp_b)
+            .await
+            .expect("read 408 body response");
+        assert!(
+            resp_b.starts_with("HTTP/1.1 408 Request Timeout\r\n"),
+            "expected 408 on stalled body, got {resp_b:?}"
         );
     }
 }

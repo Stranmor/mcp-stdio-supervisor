@@ -44,8 +44,9 @@ jobs:
           fi
           echo "CARGO_VER=${CARGO_VER}" >> "$GITHUB_ENV"
 
-      - name: Run full test suite on static musl target before publishing
+      - name: Run clippy and full test suite on static musl target before publishing
         run: |
+          cargo clippy --locked --all-targets -- -D warnings
           cargo build --locked --target x86_64-unknown-linux-musl --example mcp-stdio-supervisor-fixture
           cargo test --locked --target x86_64-unknown-linux-musl
 
@@ -78,7 +79,7 @@ jobs:
             mcp-stdio-supervisor-${{ github.ref_name }}-x86_64-unknown-linux-musl.tar.gz
             SHA256SUMS
 
-      - name: Create or update GitHub Release
+      - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}

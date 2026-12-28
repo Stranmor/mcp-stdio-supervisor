@@ -31,7 +31,7 @@ Most MCP servers speak JSON-RPC over `stdio` and assume a single long-lived pare
   - Strict `Host` and `Origin` header validation against DNS rebinding and cross-port loopback requests (`Host` allows `127.0.0.0/8`, `localhost`, `[::1]` matching port when present; `Origin` requires exact port match including implicit `:80` rejected on non-80 listeners).
   - Optional `0600` static Bearer token file (`--http-auth-token-file` or `broker.http_auth_token_file`, checked during `--check` and `--daemon --http`, never required by `--client`) with branchless constant-time comparison fixed in expected token length. **Security note:** without Bearer auth, any local process on the loopback interface can invoke tools; on multi-user hosts always enable Bearer auth.
   - Strict HTTP/1.1 parser: `Host`/`Origin`/Bearer auth enforced before `405` on unknown methods; supports `Expect: 100-continue` (`417 Expectation Failed` for unknown expectations); rejects `Transfer-Encoding: chunked`, duplicate `Content-Length` / `Content-Type` / `Expect`, JSON-RPC batches, and malformed headers.
-  - Aggregate memory & concurrency caps: `64` concurrent HTTP connections, `64` concurrent Unix broker connections, `10s`/`30s` header/body read timeouts (`408`), `64 MiB` per-frame limit, and a shared **`128 MiB` in-flight payload budget** across both HTTP (`503 Service Unavailable` with `Retry-After: 1`) and the Unix broker (`-32083` `SUPERVISOR_OVERLOADED_ERROR`).
+  - Aggregate memory & concurrency caps: `64` concurrent HTTP connections, `64` concurrent Unix broker connections, `10s`/`30s` header/body read timeouts (`408`), `64 MiB` per-frame limit, bounded in-flight backend notifications (`256` messages / `4 MiB` per exchange), and a shared **`128 MiB` in-flight payload budget** across both HTTP (`503 Service Unavailable` with `Retry-After: 1`) and the Unix broker (`-32083` `SUPERVISOR_OVERLOADED_ERROR`).
 - **Atomic file-descriptor secret & lock hygiene (`O_NOFOLLOW | O_NONBLOCK`, `zeroize`):** Config files, `dotenv` sources, exclusive locks, detached daemon PID files, HTTP auth token files, and standard-format `sops` sources (`.yaml`/`.yml`/`.json`/`.env`/`.dotenv`/`.ini`, piped over `stdin` from the validated FD via `sops --input-type <fmt> /dev/stdin`) are opened with `O_NOFOLLOW | O_NONBLOCK` and verified on the open file descriptor (`fstat`: regular file, `uid == euid`, `0600`). Unrecognized `sops` file extensions fall back to pre-exec `fstat` validation plus path invocation. Secret-looking keys (`*_TOKEN`, `*_SECRET`, `*_KEY`, `*_PASSWORD`, `*_HASH`, `*_COOKIE`) are rejected in static JSON config, and resolved secret values live in `zeroize::Zeroizing<String>` buffers before child spawn.
 - **Bounded graceful shutdown & optional systemd activation:** `SIGTERM`/`SIGINT` enforces a hard 5-second shutdown deadline in both direct stdio and `--daemon` modes, reaping abandoned children cleanly. Optional `broker.systemd_unit` lets `--client` trigger `systemctl --user start <unit>` automatically if the daemon socket is down (see [`examples/mcp-stdio-supervisor.service`](examples/mcp-stdio-supervisor.service)).
 
@@ -67,15 +67,15 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for wire framing, HTTP/1.1 contract detai
 Download and verify the self-contained static binary from [GitHub Releases](https://github.com/Stranmor/mcp-stdio-supervisor/releases):
 
 ```bash
-RELEASE_BASE="https://github.com/Stranmor/mcp-stdio-supervisor/releases/download/v0.1.2"
-ARCHIVE="mcp-stdio-supervisor-v0.1.2-x86_64-unknown-linux-musl.tar.gz"
+RELEASE_BASE="https://github.com/Stranmor/mcp-stdio-supervisor/releases/download/v0.1.3"
+ARCHIVE="mcp-stdio-supervisor-v0.1.3-x86_64-unknown-linux-musl.tar.gz"
 curl -fsSLO "${RELEASE_BASE}/${ARCHIVE}"
 curl -fsSLO "${RELEASE_BASE}/SHA256SUMS"
 sha256sum -c SHA256SUMS
 gh attestation verify "${ARCHIVE}" --repo Stranmor/mcp-stdio-supervisor
 gh attestation verify SHA256SUMS --repo Stranmor/mcp-stdio-supervisor
 tar -xzf "${ARCHIVE}"
-./mcp-stdio-supervisor-v0.1.2-x86_64-unknown-linux-musl/mcp-stdio-supervisor --help
+./mcp-stdio-supervisor-v0.1.3-x86_64-unknown-linux-musl/mcp-stdio-supervisor --help
 ```
 
 ### Build & Test from Source

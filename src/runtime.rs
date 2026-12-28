@@ -7,6 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use tokio::io::{BufReader, BufWriter};
+use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout};
 use tracing::{info, warn};
 
@@ -31,16 +32,29 @@ pub struct Runtime {
     backend: Option<BackendProcess>,
     pub(crate) state: ProtocolState,
     next_backend_id: u64,
+    shutdown: watch::Receiver<bool>,
 }
 
 impl Runtime {
     /// Creates an idle supervisor runtime for `config`; the child process spawns lazily.
     pub fn new(config: SupervisorConfig) -> Self {
+        let (_tx, shutdown) = watch::channel(false);
         Self {
             config,
             backend: None,
             state: ProtocolState::default(),
             next_backend_id: 1,
+            shutdown,
+        }
+    }
+
+    pub(crate) fn with_shutdown(config: SupervisorConfig, shutdown: watch::Receiver<bool>) -> Self {
+        Self {
+            config,
+            backend: None,
+            state: ProtocolState::default(),
+            next_backend_id: 1,
+            shutdown,
         }
     }
 
@@ -579,6 +593,14 @@ impl Runtime {
             return false;
         };
 
+        let mut shutdown = self.shutdown.clone();
+        if *shutdown.borrow() {
+            info!(
+                detached_daemon_pid = pid,
+                "supervisor shutdown already requested; skipping detached daemon recycle"
+            );
+            return false;
+        }
         warn!(
             detached_daemon_pid = pid,
             pid_file = %pid_file.display(),
@@ -594,6 +616,13 @@ impl Runtime {
 
         let wait_deadline = Instant::now() + BACKEND_SHUTDOWN_TIMEOUT;
         while Instant::now() < wait_deadline {
+            if *shutdown.borrow() {
+                info!(
+                    detached_daemon_pid = pid,
+                    "supervisor shutdown preempted detached daemon recycle before SIGKILL escalation"
+                );
+                return false;
+            }
             let markers_poll = markers.clone();
             let still_same_live = tokio::task::spawn_blocking(move || {
                 proc_matches_identity(pid, original_starttime, &markers_poll)
@@ -603,9 +632,27 @@ impl Runtime {
             if !still_same_live {
                 return true;
             }
-            sleep(Duration::from_millis(50)).await;
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_ok() && *shutdown.borrow() {
+                        info!(
+                            detached_daemon_pid = pid,
+                            "supervisor shutdown preempted detached daemon recycle"
+                        );
+                        return false;
+                    }
+                }
+                _ = sleep(Duration::from_millis(50)) => {}
+            }
         }
 
+        if *shutdown.borrow() {
+            info!(
+                detached_daemon_pid = pid,
+                "supervisor shutdown preempted detached daemon SIGKILL escalation"
+            );
+            return false;
+        }
         // Re-verify process start time and cmdline before escalating to SIGKILL
         // to prevent killing a recycled OS PID.
         let markers_verify = markers.clone();
@@ -630,6 +677,13 @@ impl Runtime {
             }
             let kill_deadline = Instant::now() + Duration::from_millis(500);
             while Instant::now() < kill_deadline {
+                if *shutdown.borrow() {
+                    info!(
+                        detached_daemon_pid = pid,
+                        "supervisor shutdown preempted detached daemon SIGKILL grace wait"
+                    );
+                    return false;
+                }
                 let markers_kill = markers.clone();
                 let alive = tokio::task::spawn_blocking(move || {
                     proc_matches_identity(pid, original_starttime, &markers_kill)
@@ -639,7 +693,14 @@ impl Runtime {
                 if !alive {
                     return true;
                 }
-                sleep(Duration::from_millis(25)).await;
+                tokio::select! {
+                    changed = shutdown.changed() => {
+                        if changed.is_ok() && *shutdown.borrow() {
+                            return false;
+                        }
+                    }
+                    _ = sleep(Duration::from_millis(25)) => {}
+                }
             }
             warn!(
                 detached_daemon_pid = pid,
@@ -978,5 +1039,112 @@ mod tests {
             bad_init[0].pointer("/error/code").and_then(Value::as_i64),
             Some(-32_602)
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_paginated_tool_catalog_stops_fail_closed_on_repeated_cursor_and_page_cap() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Repeated cursor cycle: page 1 returns cursor "loop-1", page 2 returns cursor "loop-1" again.
+        let cycle_script = dir.path().join("cursor-cycle.sh");
+        std::fs::write(
+            &cycle_script,
+            "#!/bin/sh\n\
+             while IFS= read -r line; do\n\
+               id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\(\"[^\"]*\"\\|[0-9]*\\).*/\\1/p')\n\
+               case \"$line\" in\n\
+                 *'\"method\":\"initialize\"'*)\n\
+                   printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"serverInfo\":{\"name\":\"cycle\",\"version\":\"1\"}}}\\n' \"$id\"\n\
+                   ;;\n\
+                 *'\"method\":\"tools/list\"'*)\n\
+                   if printf '%s' \"$line\" | grep -q '\"cursor\":\"loop-1\"'; then\n\
+                     printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"tools\":[{\"name\":\"t_two\",\"annotations\":{\"readOnlyHint\":true}}],\"nextCursor\":\"loop-1\"}}\\n' \"$id\"\n\
+                   else\n\
+                     printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"tools\":[{\"name\":\"t_one\",\"annotations\":{\"readOnlyHint\":true}}],\"nextCursor\":\"loop-1\"}}\\n' \"$id\"\n\
+                   fi\n\
+                   ;;\n\
+               esac\n\
+             done\n",
+        )
+        .expect("write cycle script");
+        std::fs::set_permissions(&cycle_script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 0755");
+
+        let mut rt_cycle = Runtime::new(SupervisorConfig {
+            version: CONFIG_VERSION,
+            backend: BackendConfig {
+                executable: cycle_script,
+                args: Vec::new(),
+                cwd: None,
+                protocol_version: Some("2025-06-18".to_string()),
+                detached_daemon_pid_file: None,
+                detached_daemon_markers: Vec::new(),
+            },
+            environment: EnvironmentConfig::default(),
+            exclusive_locks: Vec::new(),
+            policy: PolicyConfig::default(),
+            broker: None,
+        });
+        rt_cycle
+            .ensure_catalog_ready()
+            .await
+            .expect("cursor cycle must terminate cleanly without hanging");
+        assert!(rt_cycle.state.read_only_tools.contains("t_one"));
+        assert!(rt_cycle.state.read_only_tools.contains("t_two"));
+        assert_eq!(rt_cycle.state.read_only_tools.len(), 2);
+        rt_cycle.stop().await;
+
+        // 2. Unbounded unique cursors (> MAX_TOOLS_LIST_PAGES = 64): stops at exactly 64 pages fail-closed.
+        let cap_script = dir.path().join("cursor-cap.sh");
+        std::fs::write(
+            &cap_script,
+            "#!/bin/sh\n\
+             page=0\n\
+             while IFS= read -r line; do\n\
+               id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\(\"[^\"]*\"\\|[0-9]*\\).*/\\1/p')\n\
+               case \"$line\" in\n\
+                 *'\"method\":\"initialize\"'*)\n\
+                   printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"serverInfo\":{\"name\":\"cap\",\"version\":\"1\"}}}\\n' \"$id\"\n\
+                   ;;\n\
+                 *'\"method\":\"tools/list\"'*)\n\
+                   page=$((page + 1))\n\
+                   printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"tools\":[{\"name\":\"ro_%d\",\"annotations\":{\"readOnlyHint\":true}}],\"nextCursor\":\"c_%d\"}}\\n' \"$id\" \"$page\" \"$page\"\n\
+                   ;;\n\
+               esac\n\
+             done\n",
+        )
+        .expect("write cap script");
+        std::fs::set_permissions(&cap_script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 0755");
+
+        let mut rt_cap = Runtime::new(SupervisorConfig {
+            version: CONFIG_VERSION,
+            backend: BackendConfig {
+                executable: cap_script,
+                args: Vec::new(),
+                cwd: None,
+                protocol_version: Some("2025-06-18".to_string()),
+                detached_daemon_pid_file: None,
+                detached_daemon_markers: Vec::new(),
+            },
+            environment: EnvironmentConfig::default(),
+            exclusive_locks: Vec::new(),
+            policy: PolicyConfig::default(),
+            broker: None,
+        });
+        rt_cap
+            .ensure_catalog_ready()
+            .await
+            .expect("page cap must terminate cleanly");
+        assert_eq!(
+            rt_cap.state.read_only_tools.len(),
+            MAX_TOOLS_LIST_PAGES,
+            "pagination must stop at MAX_TOOLS_LIST_PAGES"
+        );
+        assert!(rt_cap.state.read_only_tools.contains("ro_64"));
+        assert!(!rt_cap.state.read_only_tools.contains("ro_65"));
+        rt_cap.stop().await;
     }
 }
