@@ -37,17 +37,12 @@ Most MCP servers speak JSON-RPC over `stdio` and assume a single long-lived pare
 
 ```mermaid
 flowchart LR
-  C1["Agent A (stdio --client)"] -->|Unix Socket| D
-  C2["Agent B (stdio --client)"] -->|Unix Socket| D
-  C3["HTTP Client (POST /mcp)"] -->|Loopback HTTP/1.1| D
-
-  subgraph D["mcp-stdio-supervisor (--daemon)"]
-    Cache["RwLock Control-Plane Cache\n(initialize, tools/list)"]
-    Policy["Replay & Mutation Policy\n(readOnlyHint + -32080/-32081/-32082)"]
-    Mutex["Serialized Backend Mutex\n(45s RO / 240s Mutating Deadlines)"]
-  end
-
-  D -->|stdio JSON-RPC| B["Stateful MCP Backend\n(Auto-restarted + Re-bootstrapped)"]
+  C1["Agent A\n(stdio --client)"] -->|Unix Socket 0600| Router["mcp-stdio-supervisor\n(--daemon)"]
+  C2["Agent B\n(stdio --client)"] -->|Unix Socket 0600| Router
+  C3["HTTP Client\n(POST /mcp)"] -->|Loopback HTTP/1.1| Router
+  Router -->|"initialize / tools/list"| Cache["RwLock Control-Plane Cache\n(Non-Blocking)"]
+  Router -->|"tools/call"| Policy["Replay & Mutation Policy\n(readOnlyHint + -32080/-32081)"]
+  Policy -->|"Serialized Mutex\n(45s RO / 240s Mutating)"| Backend["Stateful MCP Backend\n(Auto-Restart + Bootstrap)"]
 ```
 
 | Module | Responsibility |
