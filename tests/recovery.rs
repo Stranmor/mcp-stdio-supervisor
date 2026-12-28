@@ -12,7 +12,7 @@ use tokio::time::timeout;
 
 struct Client {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
 }
 
@@ -30,17 +30,22 @@ impl Client {
         let stdout = child.stdout.take().context("supervisor stdout")?;
         Ok(Self {
             child,
-            stdin,
+            stdin: Some(stdin),
             stdout: BufReader::new(stdout),
         })
     }
 
+    fn close_stdin(&mut self) {
+        drop(self.stdin.take());
+    }
+
     async fn notify(&mut self, value: Value) -> Result<()> {
-        self.stdin
+        let stdin = self.stdin.as_mut().context("supervisor stdin closed")?;
+        stdin
             .write_all(serde_json::to_string(&value)?.as_bytes())
             .await?;
-        self.stdin.write_all(b"\n").await?;
-        self.stdin.flush().await?;
+        stdin.write_all(b"\n").await?;
+        stdin.flush().await?;
         Ok(())
     }
 
@@ -382,7 +387,7 @@ async fn backend_stop_sends_sigterm_before_sigkill_and_escalates_when_ignored() 
         }))
         .await?;
     // Close client stdin so direct stdio supervisor stops the backend cleanly.
-    drop(client.stdin);
+    client.close_stdin();
     let status = timeout(Duration::from_secs(4), client.child.wait())
         .await
         .context("supervisor did not exit after client EOF")??;
@@ -427,7 +432,7 @@ async fn backend_stop_sends_sigterm_before_sigkill_and_escalates_when_ignored() 
         }))
         .await?;
     let backend_pid: i32 = std::fs::read_to_string(&pid_file)?.trim().parse()?;
-    drop(client.stdin);
+    client.close_stdin();
     let status = timeout(Duration::from_secs(5), client.child.wait())
         .await
         .context("supervisor did not escalate to SIGKILL on SIGTERM-ignoring backend")??;
